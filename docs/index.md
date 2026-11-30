@@ -580,9 +580,9 @@ A temporary table created with `ON COMMIT DROP` is dropped
 at commit, so it may stay until then, and so may everything
 that depends on it directly, which PostgreSQL drops with it:
 its indexes, constraints and sequences, its partitions and
-inheritance children, and a function in `pg_temp` that takes
-its row type. A temporary view on the table depends on it
-through its rule, not directly, and is refused.
+inheritance children, a function in `pg_temp` that takes
+its row type, and a temporary view that reads it. A
+temporary view that reads no such table is refused.
 
 `ON COMMIT DELETE ROWS` is refused, though no rows outlast
 the request. The table itself stays, and PostgreSQL looks

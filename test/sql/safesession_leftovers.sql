@@ -284,7 +284,8 @@ COMMIT;
 -------------------------------------------------------------------------
 -- Test 6: a temporary table with ON COMMIT DROP works, with what is part
 -- of it, also when added by a later statement: an index, a sequence, a
--- constraint and a TOAST table. Nothing outlasts the request.
+-- constraint, a TOAST table and a view on it. Nothing outlasts the
+-- request.
 -------------------------------------------------------------------------
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -295,9 +296,12 @@ CREATE INDEX ON ss_lo_d (v);
 ALTER TABLE ss_lo_d ADD COLUMN w text;
 CREATE TEMP TABLE ss_lo_d2 ON COMMIT DROP AS SELECT * FROM ss_lo_d;
 SELECT count(*) FROM ss_lo_d2;
--- Anything that depends on it is dropped with it at commit
+-- Anything that depends on it is dropped with it at commit, and so is a
+-- view that reads it
 CREATE FUNCTION pg_temp.ss_lo_f(r ss_lo_d) RETURNS text LANGUAGE sql
     AS $$ SELECT r.v $$;
+CREATE TEMP VIEW ss_lo_dv AS SELECT id, v FROM ss_lo_d;
+SELECT count(*) AS view_rows FROM ss_lo_dv;
 COMMIT;
 SELECT * FROM ss_lo_left() WHERE what LIKE 'temporary%';
 
@@ -322,9 +326,9 @@ COMMIT;
 SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
 
 -------------------------------------------------------------------------
--- Test 8: other temporary objects are refused: a view, a sequence and a
--- function in pg_temp, and a view created by a function the query of an
--- allowed CREATE TABLE AS calls.
+-- Test 8: other temporary objects are refused: a view that reads no ON
+-- COMMIT DROP table, a sequence and a function in pg_temp, and a view
+-- created by a function the query of an allowed CREATE TABLE AS calls.
 -------------------------------------------------------------------------
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);

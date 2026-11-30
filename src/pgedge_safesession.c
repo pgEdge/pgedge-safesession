@@ -35,6 +35,7 @@
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_rewrite.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 /* ExplainState, referenced only by the PostgreSQL 19 planner_hook below. */
@@ -4489,8 +4490,9 @@ refuse_session_advisory_lock(Oid funcid)
  * action while the statement runs, and the first table it creates takes
  * it. Statements nested inside it, such as a function the query of CREATE
  * TABLE AS calls, run with no action, so a table they create is judged on
- * its own. Only a direct dependency counts: a temporary view on the table
- * depends on it through its rule, not directly, and is refused.
+ * its own. Only a direct dependency counts, or, for a view, one of its
+ * rules': a temporary view on the table reads it through its rule, which
+ * is part of the view, so it goes with the table and may stay too.
  *
  * ON COMMIT DELETE ROWS is not enough, though its rows go. The table
  * stays, and PostgreSQL looks in the temporary schema first for table and
@@ -4640,12 +4642,9 @@ temp_kept_object(Oid classId, Oid objectId)
     return NULL;
 }
 
-/*
- * Does obj depend directly on a kept object, so that PostgreSQL drops it
- * with that at commit?
- */
+/* Does this object depend directly on a kept object? */
 static bool
-temp_object_part_of_kept(TempObject *obj)
+temp_depends_on_kept(Oid classId, Oid objectId)
 {
     Relation    rel;
     ScanKeyData key[2];
@@ -4655,9 +4654,9 @@ temp_object_part_of_kept(TempObject *obj)
 
     rel = table_open(DependRelationId, AccessShareLock);
     ScanKeyInit(&key[0], Anum_pg_depend_classid, BTEqualStrategyNumber,
-                F_OIDEQ, ObjectIdGetDatum(obj->classId));
+                F_OIDEQ, ObjectIdGetDatum(classId));
     ScanKeyInit(&key[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
-                F_OIDEQ, ObjectIdGetDatum(obj->objectId));
+                F_OIDEQ, ObjectIdGetDatum(objectId));
     scan = systable_beginscan(rel, DependDependerIndexId, true,
                               SnapshotSelf, 2, key);
     while (!found && HeapTupleIsValid(tuple = systable_getnext(scan)))
@@ -4668,6 +4667,41 @@ temp_object_part_of_kept(TempObject *obj)
 
         if (kept != NULL)
             found = true;
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+/*
+ * Does PostgreSQL drop obj with a kept object at commit? It does when obj
+ * depends on it directly, and, for a view, when one of its rules does: a
+ * view's rule records the tables the view reads and is part of the view,
+ * so dropping the table drops the view too.
+ */
+static bool
+temp_object_part_of_kept(TempObject *obj)
+{
+    Relation    rel;
+    ScanKeyData key;
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    bool        found;
+
+    found = temp_depends_on_kept(obj->classId, obj->objectId);
+    if (found || obj->classId != RelationRelationId)
+        return found;
+
+    rel = table_open(RewriteRelationId, AccessShareLock);
+    ScanKeyInit(&key, Anum_pg_rewrite_ev_class, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(obj->objectId));
+    scan = systable_beginscan(rel, RewriteRelRulenameIndexId, true,
+                              SnapshotSelf, 1, &key);
+    while (!found && HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Form_pg_rewrite rule = (Form_pg_rewrite) GETSTRUCT(tuple);
+
+        found = temp_depends_on_kept(RewriteRelationId, rule->oid);
     }
     systable_endscan(scan);
     table_close(rel, AccessShareLock);
