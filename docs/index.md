@@ -529,8 +529,10 @@ clause on a held name gets this message too.
 
 A request also cannot leave a setting change or a prepared
 statement behind for the next request on the connection,
-or for later sessions. After the switch, these are refused
-with SQLSTATE 42501:
+or for later sessions, through the commands and calls
+below. A C function that changes a setting itself is not
+always caught; see the limits further down. After the
+switch, these are refused with SQLSTATE 42501:
 
 - A change to any setting for the whole session: `SET`
   without `LOCAL`, `RESET`, `RESET ALL`, `SET SESSION
