@@ -26,6 +26,9 @@ DROP FUNCTION IF EXISTS ss_lo_view();
 DROP FUNCTION IF EXISTS ss_lo_lock(bigint);
 DROP FUNCTION IF EXISTS ss_lo_left();
 DROP TABLE IF EXISTS ss_lo_trig;
+DROP TABLE IF EXISTS ss_lo_scr;
+DROP FUNCTION IF EXISTS ss_lo_scr_make();
+DROP FUNCTION IF EXISTS ss_lo_scr_drop();
 DROP FUNCTION IF EXISTS ss_lo_trig_fill();
 DROP FUNCTION IF EXISTS ss_lo_trig_cut();
 DROP MATERIALIZED VIEW IF EXISTS ss_lo_mv;
@@ -113,6 +116,27 @@ CREATE TRIGGER ss_lo_trig_fill BEFORE INSERT ON ss_lo_trig
 CREATE TRIGGER ss_lo_trig_cut AFTER INSERT ON ss_lo_trig
     FOR EACH STATEMENT EXECUTE FUNCTION ss_lo_trig_cut();
 GRANT INSERT ON ss_lo_trig TO safesession_lo_user;
+
+-- A table whose BEFORE trigger makes a scratch table that its AFTER
+-- trigger drops, unless the row says to keep it
+CREATE TABLE ss_lo_scr (keep bool);
+CREATE FUNCTION ss_lo_scr_make() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    CREATE TEMP TABLE IF NOT EXISTS ss_lo_scr_t (x int);
+    RETURN NEW;
+END $$;
+CREATE FUNCTION ss_lo_scr_drop() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT NEW.keep THEN
+        DROP TABLE ss_lo_scr_t;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER ss_lo_scr_make BEFORE INSERT ON ss_lo_scr
+    FOR EACH ROW EXECUTE FUNCTION ss_lo_scr_make();
+CREATE TRIGGER ss_lo_scr_drop AFTER INSERT ON ss_lo_scr
+    FOR EACH ROW EXECUTE FUNCTION ss_lo_scr_drop();
+GRANT INSERT ON ss_lo_scr TO safesession_lo_user;
 
 -- What a request left on the connection
 CREATE FUNCTION ss_lo_left() RETURNS TABLE (what text, n bigint)
@@ -428,7 +452,55 @@ SELECT set_config('role', 'safesession_lo_user', true);
 SELECT ss_lo_try('EXPLAIN ANALYZE CREATE TEMP TABLE ss_lo_e ON COMMIT DROP'
                  || ' AS SELECT 1 AS x');
 COMMIT;
+
+-------------------------------------------------------------------------
+-- Test 15: a scratch table a BEFORE trigger makes and an AFTER trigger
+-- of the same statement drops leaves nothing; one the AFTER trigger
+-- keeps is refused.
+-------------------------------------------------------------------------
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+INSERT INTO ss_lo_scr VALUES (false);
+COMMIT;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+INSERT INTO ss_lo_scr VALUES (true);
+ROLLBACK;
+
+-------------------------------------------------------------------------
+-- Test 16: an ON COMMIT DROP table the pool creates before the switch is
+-- dropped at commit too, so the request may add to it.
+-------------------------------------------------------------------------
+BEGIN;
+CREATE TEMP TABLE ss_lo_pool_d (id int) ON COMMIT DROP;
+ALTER TABLE ss_lo_pool_d OWNER TO safesession_lo_user;
+SELECT set_config('role', 'safesession_lo_user', true);
+ALTER TABLE ss_lo_pool_d ADD COLUMN v text;
+CREATE INDEX ON ss_lo_pool_d (v);
+COMMIT;
+
+-------------------------------------------------------------------------
+-- Test 17: a column a request adds to a temporary table that stays is
+-- refused, unless it drops the column again in the same statement. (A
+-- column that makes PostgreSQL create a TOAST table is refused either way,
+-- since the TOAST table stays.)
+-------------------------------------------------------------------------
+CREATE TEMP TABLE ss_lo_pool_p (id int);
+ALTER TABLE ss_lo_pool_p OWNER TO safesession_lo_user;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+DO $$
+BEGIN
+    ALTER TABLE ss_lo_pool_p ADD COLUMN v int;
+    ALTER TABLE ss_lo_pool_p DROP COLUMN v;
+END $$;
+COMMIT;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+ALTER TABLE ss_lo_pool_p ADD COLUMN w int;
+ROLLBACK;
 RESET SESSION AUTHORIZATION;
+DROP TABLE ss_lo_pool_p;
 
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();
@@ -444,6 +516,9 @@ DROP FUNCTION ss_lo_view();
 DROP FUNCTION ss_lo_lock(bigint);
 DROP FUNCTION ss_lo_left();
 DROP TABLE ss_lo_trig;
+DROP TABLE ss_lo_scr;
+DROP FUNCTION ss_lo_scr_make();
+DROP FUNCTION ss_lo_scr_drop();
 DROP FUNCTION ss_lo_trig_fill();
 DROP FUNCTION ss_lo_trig_cut();
 DROP ROLE safesession_lo_auth;

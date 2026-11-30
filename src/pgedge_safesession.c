@@ -27,6 +27,7 @@
 #include "catalog/objectaccess.h"
 #include "catalog/objectaddress.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_constraint.h"
@@ -3609,7 +3610,13 @@ safesession_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
     {
         check_role_lock();
         recheck_request_settings();
-        check_temp_leftovers(false);
+        /*
+         * A write's AFTER triggers run in ExecutorFinish, and may drop what
+         * its BEFORE triggers made, so it is judged there.
+         */
+        if (queryDesc->operation == CMD_SELECT &&
+            !queryDesc->plannedstmt->hasModifyingCTE)
+            check_temp_leftovers(false);
     }
 }
 
@@ -3886,8 +3893,13 @@ safesession_object_access(ObjectAccessType access, Oid classId,
               !plan_calls_set_config(starting_query->plannedstmt)))
         unread_set_config_seen = true;
 
-    /* After the switch; see note_temp_object() */
-    if (access == OAT_POST_CREATE && switch_done())
+    /*
+     * After the switch; see note_temp_object(). An ON COMMIT DROP table the
+     * pool creates before it is noted too, so the request can add to it.
+     */
+    if (access == OAT_POST_CREATE &&
+        (switch_done() ||
+         (temp_on_commit == ONCOMMIT_DROP && IsTransactionState())))
         note_temp_object(classId, objectId, subId);
 
     /*
@@ -4539,9 +4551,16 @@ note_temp_object(Oid classId, Oid objectId, int subId)
     Oid             nsp;
     TempObject     *obj;
     MemoryContext   old;
+    bool            dropped_table;
 
     nsp = new_object_namespace(classId, objectId, &relkind);
     if (!OidIsValid(nsp) || !isTempOrTempToastNamespace(nsp))
+        return;
+    dropped_table = temp_on_commit == ONCOMMIT_DROP && subId == 0 &&
+        isTempNamespace(nsp) &&
+        (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE);
+    /* Before the switch, only the table itself; see the call */
+    if (!dropped_table && !switch_done())
         return;
 
     old = MemoryContextSwitchTo(TopTransactionContext);
@@ -4549,12 +4568,9 @@ note_temp_object(Oid classId, Oid objectId, int subId)
     obj->classId = classId;
     obj->objectId = objectId;
     obj->subId = subId;
-    obj->dropped_table = false;
-    if (temp_on_commit == ONCOMMIT_DROP && subId == 0 &&
-        isTempNamespace(nsp) &&
-        (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE))
+    obj->dropped_table = dropped_table;
+    if (dropped_table)
     {
-        obj->dropped_table = true;
         temp_on_commit = ONCOMMIT_NOOP;
         temp_kept = lappend(temp_kept, obj);
     }
@@ -4579,6 +4595,31 @@ temp_object_exists(Oid classId, Oid objectId)
     scan = systable_beginscan(rel, get_object_oid_index(classId), true,
                               SnapshotSelf, 1, &key);
     found = HeapTupleIsValid(systable_getnext(scan));
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+/* Is this column still there, and not dropped, as this transaction sees it? */
+static bool
+temp_column_exists(Oid relid, int32 attnum)
+{
+    Relation    rel;
+    ScanKeyData key[2];
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    bool        found = false;
+
+    rel = table_open(AttributeRelationId, AccessShareLock);
+    ScanKeyInit(&key[0], Anum_pg_attribute_attrelid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(relid));
+    ScanKeyInit(&key[1], Anum_pg_attribute_attnum, BTEqualStrategyNumber,
+                F_INT2EQ, Int16GetDatum((int16) attnum));
+    scan = systable_beginscan(rel, AttributeRelidNumIndexId, true,
+                              SnapshotSelf, 2, key);
+    tuple = systable_getnext(scan);
+    if (HeapTupleIsValid(tuple))
+        found = !((Form_pg_attribute) GETSTRUCT(tuple))->attisdropped;
     systable_endscan(scan);
     table_close(rel, AccessShareLock);
     return found;
@@ -4696,6 +4737,8 @@ check_temp_leftovers(bool final)
             /* A column added to a table: judged with the table */
             if (obj->subId != 0)
             {
+                if (!temp_column_exists(obj->objectId, obj->subId))
+                    continue;
                 kept = temp_kept_object(obj->classId, obj->objectId);
                 if (kept == NULL)
                     still = lappend(still, obj);
