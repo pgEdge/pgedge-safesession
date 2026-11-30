@@ -254,7 +254,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 SELECT pg_advisory_lock(42);
 ERROR:  cannot take a session advisory lock with pg_advisory_lock(bigint) after the role switch in this transaction
 DETAIL:  The lock would stay held for the next request on the connection.
-HINT:  Use pg_advisory_xact_lock() or pg_try_advisory_xact_lock(), which let go of the lock when the transaction ends.
+HINT:  Use the transaction form, such as pg_advisory_xact_lock() or pg_advisory_xact_lock_shared(), which lets go of the lock when the transaction ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);

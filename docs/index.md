@@ -556,10 +556,15 @@ switch, these are refused with SQLSTATE 42501:
   `pg_advisory_lock`, `pg_advisory_lock_shared`,
   `pg_try_advisory_lock` and `pg_try_advisory_lock_shared`,
   in both forms, however they are called. The lock would
-  stay held, and block every other connection, until the
-  pool closed the connection. Use `pg_advisory_xact_lock`
-  or `pg_try_advisory_xact_lock`, which let go when the
-  transaction ends. The `pg_advisory_unlock` functions
+  outlast the request, so a later request on another
+  connection that wants the same lock would wait or fail,
+  until a request on that connection let it go with
+  `pg_advisory_unlock` or the pool closed the connection.
+  Use `pg_advisory_xact_lock` or
+  `pg_try_advisory_xact_lock`, or for a shared lock
+  `pg_advisory_xact_lock_shared` or
+  `pg_try_advisory_xact_lock_shared`, which let go when
+  the transaction ends. The `pg_advisory_unlock` functions
   still work.
 - A temporary object still there when the statement ends:
   a temporary table, view or sequence, or a function in
@@ -589,8 +594,9 @@ PostgreSQL drops only the column, and the table stays.
 
 `ON COMMIT DELETE ROWS` is refused, though no rows outlast
 the request. The table itself stays, and PostgreSQL looks
-in the temporary schema first for table and type names,
-even in a function with its own `search_path`. An empty
+in the temporary schema first for table and type names
+unless `search_path` names `pg_temp` later on, which most
+functions with their own `search_path` do not. An empty
 table named like one of the database's, with a rule or a
 trigger on it, would then take the next request's rows or
 claims, or run code as its role.

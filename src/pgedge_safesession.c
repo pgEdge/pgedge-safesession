@@ -4424,7 +4424,8 @@ refuse_leftover(Node *parsetree)
 
 /*
  * After the switch, a session advisory lock would stay held for the next
- * request on the connection, and block every other connection until then.
+ * request on the connection, and block other connections that want the
+ * same lock until something on the connection lets it go.
  * The functions that take one are refused when they are set up, as
  * set_config() is in safesession_object_access(), so the lock is never
  * taken. The pg_advisory_xact_lock() family, which lets go when the
@@ -4459,9 +4460,10 @@ refuse_session_advisory_lock(Oid funcid)
                     format_procedure(funcid)),
              errdetail("The lock would stay held for the next request on"
                        " the connection."),
-             errhint("Use pg_advisory_xact_lock() or"
-                     " pg_try_advisory_xact_lock(), which let go of the"
-                     " lock when the transaction ends.")));
+             errhint("Use the transaction form, such as"
+                     " pg_advisory_xact_lock() or"
+                     " pg_advisory_xact_lock_shared(), which lets go of"
+                     " the lock when the transaction ends.")));
 }
 
 /*
@@ -4496,7 +4498,8 @@ refuse_session_advisory_lock(Oid funcid)
  *
  * ON COMMIT DELETE ROWS is not enough, though its rows go. The table
  * stays, and PostgreSQL looks in the temporary schema first for table and
- * type names, even in a function with its own search_path. So an empty
+ * type names unless search_path names pg_temp later on, which most
+ * functions with their own search_path do not. So an empty
  * table named like one of the database's, with a rule or a trigger on it,
  * which have no schema and are never noted here, would take the next
  * request's rows, or its claims, or run code as its role.
