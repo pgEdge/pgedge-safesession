@@ -506,6 +506,37 @@ ROLLBACK;
 RESET SESSION AUTHORIZATION;
 DROP TABLE ss_lo_pool_p;
 
+-------------------------------------------------------------------------
+-- Test 18: a table with a column of an ON COMMIT DROP table's row type is
+-- refused. PostgreSQL drops only that column at commit, not the table.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_rt (a int) ON COMMIT DROP;
+    CREATE TEMP TABLE ss_lo_rt_user (secret text, c ss_lo_rt);
+END $$;
+ROLLBACK;
+
+-------------------------------------------------------------------------
+-- Test 19: a view kept only by an ON INSERT rule that writes to an ON
+-- COMMIT DROP table is refused. PostgreSQL drops that rule at commit, not
+-- the view.
+-------------------------------------------------------------------------
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_rv (a int) ON COMMIT DROP;
+    CREATE TEMP VIEW ss_lo_rv_view AS SELECT 1 AS a;
+    CREATE RULE ss_lo_rv_ins AS ON INSERT TO ss_lo_rv_view
+        DO INSTEAD INSERT INTO ss_lo_rv VALUES (NEW.a);
+END $$;
+ROLLBACK;
+RESET SESSION AUTHORIZATION;
+
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();
 RESET pgedge_safesession.delegating_roles;

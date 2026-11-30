@@ -4662,10 +4662,14 @@ temp_depends_on_kept(Oid classId, Oid objectId)
     while (!found && HeapTupleIsValid(tuple = systable_getnext(scan)))
     {
         Form_pg_depend  dep = (Form_pg_depend) GETSTRUCT(tuple);
-        TempObject     *kept = temp_kept_object(dep->refclassid,
-                                                dep->refobjid);
 
-        if (kept != NULL)
+        /*
+         * A column's own dependency, such as on a kept table's row type,
+         * drops only the column and leaves the table in place.
+         */
+        if (dep->objsubid != 0)
+            continue;
+        if (temp_kept_object(dep->refclassid, dep->refobjid) != NULL)
             found = true;
     }
     systable_endscan(scan);
@@ -4675,9 +4679,10 @@ temp_depends_on_kept(Oid classId, Oid objectId)
 
 /*
  * Does PostgreSQL drop obj with a kept object at commit? It does when obj
- * depends on it directly, and, for a view, when one of its rules does: a
- * view's rule records the tables the view reads and is part of the view,
- * so dropping the table drops the view too.
+ * depends on it directly, and, for a view, when its ON SELECT (_RETURN)
+ * rule does: that rule records the tables the view reads and is part of
+ * the view, so dropping the table drops the view too. Any other rule is
+ * dropped on its own and leaves the view in place.
  */
 static bool
 temp_object_part_of_kept(TempObject *obj)
@@ -4701,7 +4706,8 @@ temp_object_part_of_kept(TempObject *obj)
     {
         Form_pg_rewrite rule = (Form_pg_rewrite) GETSTRUCT(tuple);
 
-        found = temp_depends_on_kept(RewriteRelationId, rule->oid);
+        if (rule->ev_type - '0' == CMD_SELECT)
+            found = temp_depends_on_kept(RewriteRelationId, rule->oid);
     }
     systable_endscan(scan);
     table_close(rel, AccessShareLock);

@@ -908,6 +908,51 @@ HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before t
 ROLLBACK;
 RESET SESSION AUTHORIZATION;
 DROP TABLE ss_lo_pool_p;
+-------------------------------------------------------------------------
+-- Test 18: a table with a column of an ON COMMIT DROP table's row type is
+-- refused. PostgreSQL drops only that column at commit, not the table.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_rt (a int) ON COMMIT DROP;
+    CREATE TEMP TABLE ss_lo_rt_user (secret text, c ss_lo_rt);
+END $$;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  table ss_lo_rt_user would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+ROLLBACK;
+-------------------------------------------------------------------------
+-- Test 19: a view kept only by an ON INSERT rule that writes to an ON
+-- COMMIT DROP table is refused. PostgreSQL drops that rule at commit, not
+-- the view.
+-------------------------------------------------------------------------
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_rv (a int) ON COMMIT DROP;
+    CREATE TEMP VIEW ss_lo_rv_view AS SELECT 1 AS a;
+    CREATE RULE ss_lo_rv_ins AS ON INSERT TO ss_lo_rv_view
+        DO INSTEAD INSERT INTO ss_lo_rv VALUES (NEW.a);
+END $$;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  view ss_lo_rv_view would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+ROLLBACK;
+RESET SESSION AUTHORIZATION;
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();
         what         | n 

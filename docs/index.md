@@ -582,7 +582,10 @@ that depends on it directly, which PostgreSQL drops with it:
 its indexes, constraints and sequences, its partitions and
 inheritance children, a function in `pg_temp` that takes
 its row type, and a temporary view that reads it. A
-temporary view that reads no such table is refused.
+temporary view that reads no such table is refused, even
+when one of its other rules, such as `ON INSERT`, writes to
+one. So is a table with a column of that row type:
+PostgreSQL drops only the column, and the table stays.
 
 `ON COMMIT DELETE ROWS` is refused, though no rows outlast
 the request. The table itself stays, and PostgreSQL looks
