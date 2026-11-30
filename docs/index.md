@@ -569,20 +569,32 @@ switch, these are refused with SQLSTATE 42501:
   would reach the next request, whoever sends it. The
   statement is refused when it ends, so what it wrote is
   undone, and an exception block in it cannot catch the
-  error.
+  error. `COMMIT` looks again at every object the
+  transaction created, so one a later statement or an
+  `AFTER` trigger cut loose, such as a partition it
+  detached, an inheritance child it took out with `NO
+  INHERIT` or a sequence no longer `OWNED BY` the table,
+  is refused there.
 
-A temporary table created with `ON COMMIT DROP` or `ON
-COMMIT DELETE ROWS` keeps no rows past the request and may
-stay, and so may what is part of it, such as its indexes,
-constraints and sequences, also when a later statement adds
-them. With `ON COMMIT DROP`, anything else that depends on
-the table directly may stay too, such as a function in
-`pg_temp` that takes its row type, since it is dropped with
-the table at commit. A temporary view on the table depends
-on it through its rule, not directly, and is refused. An
-object the request drops again before the
-statement ends, such as a scratch table a function creates,
-uses and drops, or the tables `REFRESH MATERIALIZED VIEW
+A temporary table created with `ON COMMIT DROP` is dropped
+at commit, so it may stay until then, and so may everything
+that depends on it directly, which PostgreSQL drops with it:
+its indexes, constraints and sequences, its partitions and
+inheritance children, and a function in `pg_temp` that takes
+its row type. A temporary view on the table depends on it
+through its rule, not directly, and is refused.
+
+`ON COMMIT DELETE ROWS` is refused, though no rows outlast
+the request. The table itself stays, and PostgreSQL looks
+in the temporary schema first for table and type names,
+even in a function with its own `search_path`. An empty
+table named like one of the database's, with a rule or a
+trigger on it, would then take the next request's rows or
+claims, or run code as its role.
+
+An object the request drops again before the statement
+ends, such as a scratch table a function creates, uses and
+drops, or the tables `REFRESH MATERIALIZED VIEW
 CONCURRENTLY` makes for itself, leaves nothing and is not
 refused.
 
@@ -679,7 +691,10 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   refused: `SET LOCAL seed` sets it as well as `setseed()`,
   so refusing `setseed()` alone would not help. Do not use
   `random()` for anything secret; `gen_random_uuid()` does
-  not depend on it. A custom setting outside the locked
+  not depend on it. Nor are `lastval()` and `currval()`:
+  the next request on the connection gets the last value a
+  sequence gave this one. Take the value from `nextval()`
+  or `RETURNING` instead. A custom setting outside the locked
   prefixes, such
   as `app.owner`, that a request sets for the first time,
   even with `SET LOCAL`, stays defined for the session

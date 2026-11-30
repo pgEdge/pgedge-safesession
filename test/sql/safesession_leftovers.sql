@@ -25,6 +25,9 @@ DROP FUNCTION IF EXISTS ss_lo_undone();
 DROP FUNCTION IF EXISTS ss_lo_view();
 DROP FUNCTION IF EXISTS ss_lo_lock(bigint);
 DROP FUNCTION IF EXISTS ss_lo_left();
+DROP TABLE IF EXISTS ss_lo_trig;
+DROP FUNCTION IF EXISTS ss_lo_trig_fill();
+DROP FUNCTION IF EXISTS ss_lo_trig_cut();
 DROP MATERIALIZED VIEW IF EXISTS ss_lo_mv;
 DROP ROLE IF EXISTS safesession_lo_auth;
 DROP ROLE IF EXISTS safesession_lo_user;
@@ -89,6 +92,27 @@ BEGIN
     EXECUTE 'SELECT pg_advisory_lock($1)' USING k;
     RETURN 'locked';
 END $$;
+
+-- A table whose triggers create an ON COMMIT DROP table with a partition,
+-- fill it, and cut the partition loose, all in one INSERT
+CREATE TABLE ss_lo_trig (s text);
+CREATE FUNCTION ss_lo_trig_fill() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_tp (s text) PARTITION BY LIST (s) ON COMMIT DROP;
+    CREATE TEMP TABLE ss_lo_tc PARTITION OF ss_lo_tp DEFAULT;
+    INSERT INTO ss_lo_tp VALUES (NEW.s);
+    RETURN NEW;
+END $$;
+CREATE FUNCTION ss_lo_trig_cut() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    ALTER TABLE ss_lo_tp DETACH PARTITION ss_lo_tc;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER ss_lo_trig_fill BEFORE INSERT ON ss_lo_trig
+    FOR EACH ROW EXECUTE FUNCTION ss_lo_trig_fill();
+CREATE TRIGGER ss_lo_trig_cut AFTER INSERT ON ss_lo_trig
+    FOR EACH STATEMENT EXECUTE FUNCTION ss_lo_trig_cut();
+GRANT INSERT ON ss_lo_trig TO safesession_lo_user;
 
 -- What a request left on the connection
 CREATE FUNCTION ss_lo_left() RETURNS TABLE (what text, n bigint)
@@ -254,31 +278,24 @@ COMMIT;
 SELECT * FROM ss_lo_left() WHERE what LIKE 'temporary%';
 
 -------------------------------------------------------------------------
--- Test 7: a temporary table with ON COMMIT DELETE ROWS stays, with no
--- rows. What only refers to it, such as a function taking its row type,
--- would keep its own body and is refused.
+-- Test 7: a temporary table with ON COMMIT DELETE ROWS is refused. Its
+-- rows go, but the table stays, and PostgreSQL looks in the temporary
+-- schema first, so an empty table named like one of the database's, with
+-- a rule on it, would take the next request's rows.
 -------------------------------------------------------------------------
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
-CREATE TEMP TABLE ss_lo_r (id int PRIMARY KEY, v text) ON COMMIT DELETE ROWS;
-INSERT INTO ss_lo_r VALUES (1, 'first caller');
-COMMIT;
-BEGIN;
-SELECT set_config('role', 'safesession_lo_user', true);
-SELECT count(*) AS rows_left FROM ss_lo_r;
-COMMIT;
-BEGIN;
-SELECT set_config('role', 'safesession_lo_user', true);
-CREATE TEMP TABLE ss_lo_r2 (v text) ON COMMIT DELETE ROWS;
--- Terse: the message names the temporary schema, whose number varies
-\set VERBOSITY terse
-CREATE FUNCTION pg_temp.ss_lo_g(r ss_lo_r2) RETURNS text LANGUAGE sql
-    AS $$ SELECT 'first caller' $$;
-\set VERBOSITY default
+CREATE TEMP TABLE ss_lo_r (v text) ON COMMIT DELETE ROWS;
 ROLLBACK;
-RESET SESSION AUTHORIZATION;
-DROP TABLE ss_lo_r;
-SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_mv (id int) ON COMMIT DELETE ROWS;
+    CREATE RULE ss_lo_take AS ON INSERT TO ss_lo_mv DO ALSO NOTIFY ss_lo_chan;
+END $$;
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
 
 -------------------------------------------------------------------------
 -- Test 8: other temporary objects are refused: a view, a sequence and a
@@ -350,6 +367,69 @@ ROLLBACK;
 RESET SESSION AUTHORIZATION;
 RESET pgedge_safesession.acting_read_only_roles;
 
+-------------------------------------------------------------------------
+-- Test 12: partitions and inheritance children of an ON COMMIT DROP table
+-- are dropped with it, so they may stay until COMMIT.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+CREATE TEMP TABLE ss_lo_pa (a int, s text) PARTITION BY LIST (a)
+    ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pa1 PARTITION OF ss_lo_pa FOR VALUES IN (1);
+CREATE TEMP TABLE ss_lo_ph (s text) ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pi () INHERITS (ss_lo_ph);
+INSERT INTO ss_lo_pa VALUES (1, 'first caller');
+INSERT INTO ss_lo_pi VALUES ('first caller');
+SELECT (SELECT count(*) FROM ss_lo_pa) + (SELECT count(*) FROM ss_lo_ph)
+    AS rows_in_request;
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
+
+-------------------------------------------------------------------------
+-- Test 13: what is cut loose from an ON COMMIT DROP table before COMMIT
+-- would outlast it, so COMMIT judges every object again and refuses it:
+-- a detached partition, an inheritance child no longer inheriting, a
+-- sequence no longer owned, and a partition detached by an AFTER trigger
+-- of the statement that created it.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+CREATE TEMP TABLE ss_lo_pb (s text) PARTITION BY LIST (s) ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pb1 PARTITION OF ss_lo_pb DEFAULT;
+INSERT INTO ss_lo_pb VALUES ('first caller');
+ALTER TABLE ss_lo_pb DETACH PARTITION ss_lo_pb1;
+COMMIT;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+CREATE TEMP TABLE ss_lo_pc (s text) ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pc1 () INHERITS (ss_lo_pc);
+ALTER TABLE ss_lo_pc1 NO INHERIT ss_lo_pc;
+COMMIT;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+CREATE TEMP TABLE ss_lo_pd (id int) ON COMMIT DROP;
+CREATE TEMP SEQUENCE ss_lo_pd_s OWNED BY ss_lo_pd.id;
+ALTER SEQUENCE ss_lo_pd_s OWNED BY NONE;
+COMMIT;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+INSERT INTO ss_lo_trig VALUES ('first caller');
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what LIKE 'temporary%';
+
+-------------------------------------------------------------------------
+-- Test 14: EXPLAIN ANALYZE of CREATE TABLE AS ... ON COMMIT DROP is
+-- allowed like the statement it runs.
+-------------------------------------------------------------------------
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+SELECT ss_lo_try('EXPLAIN ANALYZE CREATE TEMP TABLE ss_lo_e ON COMMIT DROP'
+                 || ' AS SELECT 1 AS x');
+COMMIT;
+RESET SESSION AUTHORIZATION;
+
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();
 RESET pgedge_safesession.delegating_roles;
@@ -363,6 +443,9 @@ DROP FUNCTION ss_lo_undone();
 DROP FUNCTION ss_lo_view();
 DROP FUNCTION ss_lo_lock(bigint);
 DROP FUNCTION ss_lo_left();
+DROP TABLE ss_lo_trig;
+DROP FUNCTION ss_lo_trig_fill();
+DROP FUNCTION ss_lo_trig_cut();
 DROP ROLE safesession_lo_auth;
 DROP ROLE safesession_lo_user;
 DROP ROLE safesession_lo_reader;

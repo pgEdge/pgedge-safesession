@@ -58,7 +58,7 @@ and this project adheres to
   session advisory lock functions, and a temporary object
   still there when the statement ends are refused with
   SQLSTATE 42501. A temporary table with `ON COMMIT DROP`
-  or `ON COMMIT DELETE ROWS` is allowed (see Role Lock)
+  is allowed (see Role Lock)
 - A `set_config()` call of a request setting that
   SafeSession cannot read before it runs, such as one whose
   setting name is built at run time, is refused with its

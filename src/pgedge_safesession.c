@@ -1788,22 +1788,24 @@ typedef struct TempObject
     Oid         classId;
     Oid         objectId;
     int32       subId;
-    bool        drops;          /* kept: dropped at commit with its table */
+    bool        dropped_table;  /* a table created ON COMMIT DROP */
 } TempObject;
 
-/* Created after the switch and not judged yet, in creation order */
+/* Every one created after the switch in this transaction */
+static List              *temp_noted = NIL;
+/* Those not judged yet, in creation order */
 static List              *temp_created = NIL;
-/* Allowed to stay: ON COMMIT tables and what is part of them */
+/* Allowed to stay, as last judged: ON COMMIT DROP tables and their parts */
 static List              *temp_kept = NIL;
 /*
- * The ON COMMIT action of the CREATE TABLE or CREATE TABLE AS running at
- * this level, until it creates its table; ONCOMMIT_NOOP otherwise.
+ * ONCOMMIT_DROP while a CREATE TABLE or CREATE TABLE AS ... ON COMMIT DROP
+ * runs at this level, until it creates its table; ONCOMMIT_NOOP otherwise.
  */
 static OnCommitAction     temp_on_commit = ONCOMMIT_NOOP;
 
 /* These live in the transaction's memory; forget them when that goes. */
 static void recheck_request_settings(void);
-static void check_temp_leftovers(void);
+static void check_temp_leftovers(bool final);
 static void note_temp_object(Oid classId, Oid objectId, int subId);
 static bool is_session_advisory_lock(Oid funcid);
 static void refuse_session_advisory_lock(Oid funcid);
@@ -1815,7 +1817,7 @@ safesession_xact_callback(XactEvent event, void *arg)
     if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
     {
         recheck_request_settings();
-        check_temp_leftovers();
+        check_temp_leftovers(true);
     }
     if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
         event == XACT_EVENT_PREPARE ||
@@ -1824,6 +1826,7 @@ safesession_xact_callback(XactEvent event, void *arg)
     {
         unchecked_plans = NULL;
         pool_session_changes = NIL;
+        temp_noted = NIL;
         temp_created = NIL;
         temp_kept = NIL;
         temp_on_commit = ONCOMMIT_NOOP;
@@ -3606,7 +3609,7 @@ safesession_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
     {
         check_role_lock();
         recheck_request_settings();
-        check_temp_leftovers();
+        check_temp_leftovers(false);
     }
 }
 
@@ -3636,7 +3639,7 @@ safesession_ExecutorFinish(QueryDesc *queryDesc)
     {
         check_role_lock();
         recheck_request_settings();
-        check_temp_leftovers();
+        check_temp_leftovers(false);
     }
 }
 
@@ -4459,27 +4462,30 @@ refuse_session_advisory_lock(Oid funcid)
  * the transaction back. An object the request drops again, such as a
  * temporary table a function creates, uses and drops, or the ones REFRESH
  * MATERIALIZED VIEW CONCURRENTLY makes for itself, leaves nothing and is
- * not refused.
+ * not refused. Before COMMIT, every object noted in the transaction is
+ * judged again from the start, as the catalog then stands, so one that a
+ * later statement, or an AFTER trigger of the same one, cut loose from its
+ * table, such as a partition it detached, is refused too.
  *
- * A temporary table created with ON COMMIT DROP or ON COMMIT DELETE ROWS
- * keeps no rows past the request, so it may stay, and so may what is part
- * of it: its TOAST table, indexes, constraints, row type and sequences.
- * Such a table is told from its CREATE TABLE or CREATE TABLE AS statement,
- * since PostgreSQL does not store the ON COMMIT action in the catalog:
- * temp_on_commit holds the action while the statement runs, and the first
- * table it creates takes it. Statements nested inside it, such as a
- * function the query of CREATE TABLE AS calls, run with no action, so a
- * table they create is judged on its own.
+ * A temporary table created with ON COMMIT DROP is dropped at commit, so
+ * it may stay until then, and so may everything that depends on it
+ * directly, which PostgreSQL drops with it: its TOAST table, indexes,
+ * constraints, row type and sequences, its partitions and inheritance
+ * children, and a function that takes its row type. Such a table is told
+ * from its CREATE TABLE or CREATE TABLE AS statement, since PostgreSQL does
+ * not store the ON COMMIT action in the catalog: temp_on_commit holds the
+ * action while the statement runs, and the first table it creates takes
+ * it. Statements nested inside it, such as a function the query of CREATE
+ * TABLE AS calls, run with no action, so a table they create is judged on
+ * its own. Only a direct dependency counts: a temporary view on the table
+ * depends on it through its rule, not directly, and is refused.
  *
- * An object is part of a table when the catalog records that it depends on
- * it. Everything that depends on an ON COMMIT DROP table in any way is
- * dropped with it at commit, so that is enough there. For an ON COMMIT
- * DELETE ROWS table, which stays, only what is part of it may stay: an
- * object that merely refers to it, such as a temporary function that takes
- * its row type, would keep its own body for the next request and is
- * refused. Only a direct dependency counts: a temporary view on an ON
- * COMMIT DROP table depends on it through its rule, not directly, and is
- * refused.
+ * ON COMMIT DELETE ROWS is not enough, though its rows go. The table
+ * stays, and PostgreSQL looks in the temporary schema first for table and
+ * type names, even in a function with its own search_path. So an empty
+ * table named like one of the database's, with a rule or a trigger on it,
+ * which have no schema and are never noted here, would take the next
+ * request's rows, or its claims, or run code as its role.
  */
 
 /* The namespace, and for a relation its kind, of a new catalog row */
@@ -4543,17 +4549,18 @@ note_temp_object(Oid classId, Oid objectId, int subId)
     obj->classId = classId;
     obj->objectId = objectId;
     obj->subId = subId;
-    obj->drops = false;
-    if (temp_on_commit != ONCOMMIT_NOOP && subId == 0 &&
+    obj->dropped_table = false;
+    if (temp_on_commit == ONCOMMIT_DROP && subId == 0 &&
         isTempNamespace(nsp) &&
         (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE))
     {
-        obj->drops = temp_on_commit == ONCOMMIT_DROP;
+        obj->dropped_table = true;
         temp_on_commit = ONCOMMIT_NOOP;
         temp_kept = lappend(temp_kept, obj);
     }
     else
         temp_created = lappend(temp_created, obj);
+    temp_noted = lappend(temp_noted, obj);
     MemoryContextSwitchTo(old);
 }
 
@@ -4593,11 +4600,11 @@ temp_kept_object(Oid classId, Oid objectId)
 }
 
 /*
- * Does obj depend directly on a kept object, so that it is part of it? Sets
- * *drops when what it depends on is dropped at commit.
+ * Does obj depend directly on a kept object, so that PostgreSQL drops it
+ * with that at commit?
  */
 static bool
-temp_object_part_of_kept(TempObject *obj, bool *drops)
+temp_object_part_of_kept(TempObject *obj)
 {
     Relation    rel;
     ScanKeyData key[2];
@@ -4618,14 +4625,8 @@ temp_object_part_of_kept(TempObject *obj, bool *drops)
         TempObject     *kept = temp_kept_object(dep->refclassid,
                                                 dep->refobjid);
 
-        if (kept == NULL)
-            continue;
-        /* Anything goes with a dropped table; only parts stay with others */
-        if (kept->drops || dep->deptype != DEPENDENCY_NORMAL)
-        {
-            *drops = kept->drops;
+        if (kept != NULL)
             found = true;
-        }
     }
     systable_endscan(scan);
     table_close(rel, AccessShareLock);
@@ -4633,18 +4634,45 @@ temp_object_part_of_kept(TempObject *obj, bool *drops)
 }
 
 /*
- * When a statement ends, and before COMMIT: refuse a temporary object
- * created after the switch that is still there and may not stay.
+ * When a statement ends, refuse a temporary object it created after the
+ * switch that is still there and may not stay. Before COMMIT (final),
+ * judge every object the transaction created again, from the tables with
+ * their own ON COMMIT action, as the catalog now stands.
  */
 static void
-check_temp_leftovers(void)
+check_temp_leftovers(bool final)
 {
-    List       *left;
+    List       *left = NIL;
     bool        progress = true;
 
-    if (temp_created == NIL || !IsTransactionState())
+    if (!IsTransactionState())
         return;
-    left = temp_created;
+    if (final)
+    {
+        ListCell       *lc;
+        MemoryContext   old;
+
+        if (temp_noted == NIL)
+            return;
+        old = MemoryContextSwitchTo(TopTransactionContext);
+        temp_kept = NIL;
+        foreach(lc, temp_noted)
+        {
+            TempObject *obj = lfirst(lc);
+
+            if (obj->dropped_table)
+                temp_kept = lappend(temp_kept, obj);
+            else
+                left = lappend(left, obj);
+        }
+        MemoryContextSwitchTo(old);
+    }
+    else
+    {
+        if (temp_created == NIL)
+            return;
+        left = temp_created;
+    }
     temp_created = NIL;
 
     /*
@@ -4662,7 +4690,6 @@ check_temp_leftovers(void)
         {
             TempObject *obj = lfirst(lc);
             TempObject *kept;
-            bool        drops = false;
 
             if (!temp_object_exists(obj->classId, obj->objectId))
                 continue;
@@ -4674,12 +4701,11 @@ check_temp_leftovers(void)
                     still = lappend(still, obj);
                 continue;
             }
-            if (temp_object_part_of_kept(obj, &drops))
+            if (temp_object_part_of_kept(obj))
             {
                 MemoryContext old =
                     MemoryContextSwitchTo(TopTransactionContext);
 
-                obj->drops = drops;
                 temp_kept = lappend(temp_kept, obj);
                 MemoryContextSwitchTo(old);
                 progress = true;
@@ -4718,27 +4744,35 @@ check_temp_leftovers(void)
                  errdetail("%s would stay on the connection for the next"
                            " request.",
                            desc ? desc : "A temporary object"),
-                 errhint("Create a temporary table with ON COMMIT DROP or"
-                         " ON COMMIT DELETE ROWS, or drop the object before"
-                         " the statement ends.")));
+                 errhint("Create a temporary table with ON COMMIT DROP, or"
+                         " drop the object before the statement ends.")));
     }
 }
 
-/* The ON COMMIT action of a statement that creates a table, if any */
+/* ONCOMMIT_DROP for a statement that creates a table ON COMMIT DROP */
 static OnCommitAction
 statement_on_commit(Node *parsetree)
 {
     OnCommitAction action = ONCOMMIT_NOOP;
 
+    /* EXPLAIN ANALYZE CREATE TABLE AS runs the statement it explains */
+    if (IsA(parsetree, ExplainStmt))
+    {
+        Node *query = ((ExplainStmt *) parsetree)->query;
+
+        if (query != NULL && IsA(query, Query) &&
+            ((Query *) query)->commandType == CMD_UTILITY)
+            parsetree = ((Query *) query)->utilityStmt;
+    }
+    if (parsetree == NULL)
+        return ONCOMMIT_NOOP;
     if (IsA(parsetree, CreateStmt))
         action = ((CreateStmt *) parsetree)->oncommit;
     else if (IsA(parsetree, CreateTableAsStmt) &&
              ((CreateTableAsStmt *) parsetree)->objtype == OBJECT_TABLE &&
              ((CreateTableAsStmt *) parsetree)->into != NULL)
         action = ((CreateTableAsStmt *) parsetree)->into->onCommit;
-    if (action == ONCOMMIT_DROP || action == ONCOMMIT_DELETE_ROWS)
-        return action;
-    return ONCOMMIT_NOOP;
+    return action == ONCOMMIT_DROP ? ONCOMMIT_DROP : ONCOMMIT_NOOP;
 }
 
 /*
@@ -5111,7 +5145,7 @@ safesession_ProcessUtility(PlannedStmt *pstmt,
         if (exec_nesting_level == 0)
         {
             recheck_request_settings();
-            check_temp_leftovers();
+            check_temp_leftovers(false);
         }
     }
 

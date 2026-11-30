@@ -23,6 +23,9 @@ DROP FUNCTION IF EXISTS ss_lo_undone();
 DROP FUNCTION IF EXISTS ss_lo_view();
 DROP FUNCTION IF EXISTS ss_lo_lock(bigint);
 DROP FUNCTION IF EXISTS ss_lo_left();
+DROP TABLE IF EXISTS ss_lo_trig;
+DROP FUNCTION IF EXISTS ss_lo_trig_fill();
+DROP FUNCTION IF EXISTS ss_lo_trig_cut();
 DROP MATERIALIZED VIEW IF EXISTS ss_lo_mv;
 DROP ROLE IF EXISTS safesession_lo_auth;
 DROP ROLE IF EXISTS safesession_lo_user;
@@ -79,6 +82,26 @@ BEGIN
     EXECUTE 'SELECT pg_advisory_lock($1)' USING k;
     RETURN 'locked';
 END $$;
+-- A table whose triggers create an ON COMMIT DROP table with a partition,
+-- fill it, and cut the partition loose, all in one INSERT
+CREATE TABLE ss_lo_trig (s text);
+CREATE FUNCTION ss_lo_trig_fill() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_tp (s text) PARTITION BY LIST (s) ON COMMIT DROP;
+    CREATE TEMP TABLE ss_lo_tc PARTITION OF ss_lo_tp DEFAULT;
+    INSERT INTO ss_lo_tp VALUES (NEW.s);
+    RETURN NEW;
+END $$;
+CREATE FUNCTION ss_lo_trig_cut() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    ALTER TABLE ss_lo_tp DETACH PARTITION ss_lo_tc;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER ss_lo_trig_fill BEFORE INSERT ON ss_lo_trig
+    FOR EACH ROW EXECUTE FUNCTION ss_lo_trig_fill();
+CREATE TRIGGER ss_lo_trig_cut AFTER INSERT ON ss_lo_trig
+    FOR EACH STATEMENT EXECUTE FUNCTION ss_lo_trig_cut();
+GRANT INSERT ON ss_lo_trig TO safesession_lo_user;
 -- What a request left on the connection
 CREATE FUNCTION ss_lo_left() RETURNS TABLE (what text, n bigint)
     LANGUAGE sql AS $$
@@ -319,7 +342,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TEMP TABLE ss_lo_t (v text);
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -331,7 +354,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TABLE pg_temp.ss_lo_t (v text);
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -344,7 +367,7 @@ SET LOCAL search_path = pg_temp, public;
 CREATE TABLE ss_lo_t (v text);
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -356,7 +379,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TEMP TABLE ss_lo_t AS SELECT 'first caller' AS v;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -368,7 +391,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 SELECT 'first caller' AS v INTO TEMP ss_lo_t;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -380,7 +403,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TEMP TABLE ss_lo_t (v text) ON COMMIT PRESERVE ROWS;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
         what         | n 
@@ -403,7 +426,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 SELECT ss_lo_try('CREATE TEMP TABLE ss_lo_t (v text)');
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_t would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -415,7 +438,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 SELECT ss_lo_keep();
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  table ss_lo_stash would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -467,9 +490,10 @@ SELECT * FROM ss_lo_left() WHERE what LIKE 'temporary%';
 (2 rows)
 
 -------------------------------------------------------------------------
--- Test 7: a temporary table with ON COMMIT DELETE ROWS stays, with no
--- rows. What only refers to it, such as a function taking its row type,
--- would keep its own body and is refused.
+-- Test 7: a temporary table with ON COMMIT DELETE ROWS is refused. Its
+-- rows go, but the table stays, and PostgreSQL looks in the temporary
+-- schema first, so an empty table named like one of the database's, with
+-- a rule on it, would take the next request's rows.
 -------------------------------------------------------------------------
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -478,41 +502,33 @@ SELECT set_config('role', 'safesession_lo_user', true);
  safesession_lo_user
 (1 row)
 
-CREATE TEMP TABLE ss_lo_r (id int PRIMARY KEY, v text) ON COMMIT DELETE ROWS;
-INSERT INTO ss_lo_r VALUES (1, 'first caller');
-COMMIT;
-BEGIN;
-SELECT set_config('role', 'safesession_lo_user', true);
-     set_config      
----------------------
- safesession_lo_user
-(1 row)
-
-SELECT count(*) AS rows_left FROM ss_lo_r;
- rows_left 
------------
-         0
-(1 row)
-
-COMMIT;
-BEGIN;
-SELECT set_config('role', 'safesession_lo_user', true);
-     set_config      
----------------------
- safesession_lo_user
-(1 row)
-
-CREATE TEMP TABLE ss_lo_r2 (v text) ON COMMIT DELETE ROWS;
--- Terse: the message names the temporary schema, whose number varies
-\set VERBOSITY terse
-CREATE FUNCTION pg_temp.ss_lo_g(r ss_lo_r2) RETURNS text LANGUAGE sql
-    AS $$ SELECT 'first caller' $$;
+CREATE TEMP TABLE ss_lo_r (v text) ON COMMIT DELETE ROWS;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
-\set VERBOSITY default
+DETAIL:  table ss_lo_r would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
-RESET SESSION AUTHORIZATION;
-DROP TABLE ss_lo_r;
-SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_mv (id int) ON COMMIT DELETE ROWS;
+    CREATE RULE ss_lo_take AS ON INSERT TO ss_lo_mv DO ALSO NOTIFY ss_lo_chan;
+END $$;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  table ss_lo_mv would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
+        what         | n 
+---------------------+---
+ temporary relations | 0
+(1 row)
+
 -------------------------------------------------------------------------
 -- Test 8: other temporary objects are refused: a view, a sequence and a
 -- function in pg_temp, and a view created by a function the query of an
@@ -528,7 +544,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TEMP VIEW ss_lo_v AS SELECT 'first caller' AS v;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  view ss_lo_v would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -540,7 +556,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TEMP SEQUENCE ss_lo_s;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  sequence ss_lo_s would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
@@ -565,7 +581,7 @@ SELECT set_config('role', 'safesession_lo_user', true);
 CREATE TEMP TABLE ss_lo_c ON COMMIT DROP AS SELECT ss_lo_view() AS x;
 ERROR:  cannot leave a temporary object after the role switch in this transaction
 DETAIL:  view ss_lo_v would stay on the connection for the next request.
-HINT:  Create a temporary table with ON COMMIT DROP or ON COMMIT DELETE ROWS, or drop the object before the statement ends.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
 ROLLBACK;
 SELECT * FROM ss_lo_left() WHERE what LIKE 'temporary%';
         what         | n 
@@ -661,6 +677,129 @@ SELECT ss_lo_try('SELECT pg_advisory_lock(42)');
 ROLLBACK;
 RESET SESSION AUTHORIZATION;
 RESET pgedge_safesession.acting_read_only_roles;
+-------------------------------------------------------------------------
+-- Test 12: partitions and inheritance children of an ON COMMIT DROP table
+-- are dropped with it, so they may stay until COMMIT.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+CREATE TEMP TABLE ss_lo_pa (a int, s text) PARTITION BY LIST (a)
+    ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pa1 PARTITION OF ss_lo_pa FOR VALUES IN (1);
+CREATE TEMP TABLE ss_lo_ph (s text) ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pi () INHERITS (ss_lo_ph);
+INSERT INTO ss_lo_pa VALUES (1, 'first caller');
+INSERT INTO ss_lo_pi VALUES ('first caller');
+SELECT (SELECT count(*) FROM ss_lo_pa) + (SELECT count(*) FROM ss_lo_ph)
+    AS rows_in_request;
+ rows_in_request 
+-----------------
+               2
+(1 row)
+
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
+        what         | n 
+---------------------+---
+ temporary relations | 0
+(1 row)
+
+-------------------------------------------------------------------------
+-- Test 13: what is cut loose from an ON COMMIT DROP table before COMMIT
+-- would outlast it, so COMMIT judges every object again and refuses it:
+-- a detached partition, an inheritance child no longer inheriting, a
+-- sequence no longer owned, and a partition detached by an AFTER trigger
+-- of the statement that created it.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+CREATE TEMP TABLE ss_lo_pb (s text) PARTITION BY LIST (s) ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pb1 PARTITION OF ss_lo_pb DEFAULT;
+INSERT INTO ss_lo_pb VALUES ('first caller');
+ALTER TABLE ss_lo_pb DETACH PARTITION ss_lo_pb1;
+COMMIT;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  table ss_lo_pb1 would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+CREATE TEMP TABLE ss_lo_pc (s text) ON COMMIT DROP;
+CREATE TEMP TABLE ss_lo_pc1 () INHERITS (ss_lo_pc);
+ALTER TABLE ss_lo_pc1 NO INHERIT ss_lo_pc;
+COMMIT;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  table ss_lo_pc1 would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+CREATE TEMP TABLE ss_lo_pd (id int) ON COMMIT DROP;
+CREATE TEMP SEQUENCE ss_lo_pd_s OWNED BY ss_lo_pd.id;
+ALTER SEQUENCE ss_lo_pd_s OWNED BY NONE;
+COMMIT;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  sequence ss_lo_pd_s would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+INSERT INTO ss_lo_trig VALUES ('first caller');
+COMMIT;
+ERROR:  cannot leave a temporary object after the role switch in this transaction
+DETAIL:  table ss_lo_tc would stay on the connection for the next request.
+HINT:  Create a temporary table with ON COMMIT DROP, or drop the object before the statement ends.
+SELECT * FROM ss_lo_left() WHERE what LIKE 'temporary%';
+        what         | n 
+---------------------+---
+ temporary relations | 0
+ temporary functions | 0
+(2 rows)
+
+-------------------------------------------------------------------------
+-- Test 14: EXPLAIN ANALYZE of CREATE TABLE AS ... ON COMMIT DROP is
+-- allowed like the statement it runs.
+-------------------------------------------------------------------------
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+     set_config      
+---------------------
+ safesession_lo_user
+(1 row)
+
+SELECT ss_lo_try('EXPLAIN ANALYZE CREATE TEMP TABLE ss_lo_e ON COMMIT DROP'
+                 || ' AS SELECT 1 AS x');
+ ss_lo_try 
+-----------
+ ok
+(1 row)
+
+COMMIT;
+RESET SESSION AUTHORIZATION;
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();
         what         | n 
@@ -682,6 +821,9 @@ DROP FUNCTION ss_lo_undone();
 DROP FUNCTION ss_lo_view();
 DROP FUNCTION ss_lo_lock(bigint);
 DROP FUNCTION ss_lo_left();
+DROP TABLE ss_lo_trig;
+DROP FUNCTION ss_lo_trig_fill();
+DROP FUNCTION ss_lo_trig_cut();
 DROP ROLE safesession_lo_auth;
 DROP ROLE safesession_lo_user;
 DROP ROLE safesession_lo_reader;
