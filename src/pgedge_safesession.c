@@ -4645,6 +4645,19 @@ temp_kept_object(Oid classId, Oid objectId)
     return NULL;
 }
 
+/*
+ * The table a row type, or an array of one, belongs to. A table the pool
+ * creates ON COMMIT DROP before the switch is noted without these types,
+ * which PostgreSQL makes first and drops with the table.
+ */
+static Oid
+temp_type_relation(Oid typid)
+{
+    Oid         elem = get_element_type(typid);
+
+    return get_typ_typrelid(OidIsValid(elem) ? elem : typid);
+}
+
 /* Does this object depend directly on a kept object? */
 static bool
 temp_depends_on_kept(Oid classId, Oid objectId)
@@ -4672,7 +4685,10 @@ temp_depends_on_kept(Oid classId, Oid objectId)
          */
         if (dep->objsubid != 0)
             continue;
-        if (temp_kept_object(dep->refclassid, dep->refobjid) != NULL)
+        if (temp_kept_object(dep->refclassid, dep->refobjid) != NULL ||
+            (dep->refclassid == TypeRelationId &&
+             temp_kept_object(RelationRelationId,
+                              temp_type_relation(dep->refobjid)) != NULL))
             found = true;
     }
     systable_endscan(scan);

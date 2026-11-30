@@ -473,7 +473,9 @@ ROLLBACK;
 
 -------------------------------------------------------------------------
 -- Test 16: an ON COMMIT DROP table the pool creates before the switch is
--- dropped at commit too, so the request may add to it.
+-- dropped at commit too, so the request may add to it, and may create a
+-- function that takes its row type, or an array of it, which PostgreSQL
+-- drops with the table.
 -------------------------------------------------------------------------
 BEGIN;
 CREATE TEMP TABLE ss_lo_pool_d (id int) ON COMMIT DROP;
@@ -481,6 +483,10 @@ ALTER TABLE ss_lo_pool_d OWNER TO safesession_lo_user;
 SELECT set_config('role', 'safesession_lo_user', true);
 ALTER TABLE ss_lo_pool_d ADD COLUMN v text;
 CREATE INDEX ON ss_lo_pool_d (v);
+CREATE FUNCTION pg_temp.ss_lo_pool_f(pg_temp.ss_lo_pool_d) RETURNS int
+    LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION pg_temp.ss_lo_pool_fa(pg_temp.ss_lo_pool_d[]) RETURNS int
+    LANGUAGE sql AS 'SELECT 1';
 COMMIT;
 
 -------------------------------------------------------------------------
