@@ -183,8 +183,9 @@ server log says so.
 Default: empty
 
 Login roles whose `UPDATE` and `DELETE` must have a
-`WHERE` clause. A session whose login role is one of these
-roles, or a member of one that can act as it, has an
+`WHERE` clause. A session is covered when the role it
+logged in as, or its session user, is one of these roles or
+a member of one that can act as it. Such a session has an
 `UPDATE` or `DELETE` with no `WHERE` clause refused, with
 SQLSTATE 21000 and `UPDATE requires a WHERE clause` (or
 `DELETE`). PostgREST answers it with 400. Set it to the
@@ -196,11 +197,14 @@ whole table.
   the session calls, `SECURITY DEFINER` ones included, so
   an app function with an unfiltered `DELETE` stops
   working for these logins.
-- The login role is what counts, so `SET ROLE` does not
-  change it. A superuser pool that switches with
-  `SET SESSION AUTHORIZATION` is still covered, and so is
-  a superuser that is listed by name. A superuser does not
-  count as a member of a listed role.
+- `SET ROLE` changes neither role, so it does not change
+  whether a session is covered. `SET SESSION AUTHORIZATION`
+  changes the session user: a superuser that switches into
+  a listed role is covered from then on, and a listed
+  superuser pool that switches to an unlisted role is still
+  covered, because the role it logged in as still counts.
+  So is a superuser that is listed by name. A superuser
+  does not count as a member of a listed role.
 - On PostgreSQL 16 and later, a member counts only if it
   can `SET ROLE` to the listed role. The `ADMIN`-only
   membership PostgreSQL gives a `CREATEROLE` role over a
