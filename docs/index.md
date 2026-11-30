@@ -548,6 +548,43 @@ switch, these are refused with SQLSTATE 42501:
   turn off such a statement cache for the pool's login.
 - `ALTER ROLE` and `ALTER DATABASE ... SET` or `RESET`,
   which would change the settings of later sessions.
+- `LISTEN`, which would leave the connection listening.
+  `UNLISTEN` still works.
+- `DECLARE ... WITH HOLD`, which would leave the cursor
+  open. A cursor without `WITH HOLD` still works.
+- A function that takes an advisory lock for the session:
+  `pg_advisory_lock`, `pg_advisory_lock_shared`,
+  `pg_try_advisory_lock` and `pg_try_advisory_lock_shared`,
+  in both forms, however they are called. The lock would
+  stay held, and block every other connection, until the
+  pool closed the connection. Use `pg_advisory_xact_lock`
+  or `pg_try_advisory_xact_lock`, which let go when the
+  transaction ends. The `pg_advisory_unlock` functions
+  still work.
+- A temporary object still there when the statement ends:
+  a temporary table, view or sequence, or a function in
+  `pg_temp`, however it was created, such as with
+  `CREATE TABLE AS`, `SELECT ... INTO TEMP` or with
+  `pg_temp` first in `search_path`. Its rows or its body
+  would reach the next request, whoever sends it. The
+  statement is refused when it ends, so what it wrote is
+  undone, and an exception block in it cannot catch the
+  error.
+
+A temporary table created with `ON COMMIT DROP` or `ON
+COMMIT DELETE ROWS` keeps no rows past the request and may
+stay, and so may what is part of it, such as its indexes,
+constraints and sequences, also when a later statement adds
+them. With `ON COMMIT DROP`, anything else that depends on
+the table directly may stay too, such as a function in
+`pg_temp` that takes its row type, since it is dropped with
+the table at commit. A temporary view on the table depends
+on it through its rule, not directly, and is refused. An
+object the request drops again before the
+statement ends, such as a scratch table a function creates,
+uses and drops, or the tables `REFRESH MATERIALIZED VIEW
+CONCURRENTLY` makes for itself, leaves nothing and is not
+refused.
 
 The next request on the connection then works as usual. A
 read-only request keeps the read-only error where the
@@ -638,11 +675,12 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   `set_config()` call that is checked when the statement
   ends. Otherwise the change stays for the next request.
   Use `SET LOCAL pg_trgm.similarity_threshold` instead.
-- Other things that can outlast a request are not refused:
-  `LISTEN`, a temporary table, a cursor `WITH HOLD`, an
-  advisory lock taken for the session, or the state of
-  `random()`, which `SET LOCAL seed` or `setseed()` can
-  set. A custom setting outside the locked prefixes, such
+- The state of `random()` can outlast a request and is not
+  refused: `SET LOCAL seed` sets it as well as `setseed()`,
+  so refusing `setseed()` alone would not help. Do not use
+  `random()` for anything secret; `gen_random_uuid()` does
+  not depend on it. A custom setting outside the locked
+  prefixes, such
   as `app.owner`, that a request sets for the first time,
   even with `SET LOCAL`, stays defined for the session
   with an empty value: on the next request,
