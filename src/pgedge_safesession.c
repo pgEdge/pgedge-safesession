@@ -1757,7 +1757,13 @@ check_unchecked_plan(PlannedStmt *stmt)
         refuse_unfiltered(plan->cmd, current_role_is_restricted());
 }
 
-/* The table lives in the transaction's memory; forget it when that goes. */
+/*
+ * The pool's own changes for the whole session made in this transaction
+ * before the switch, as "name=value"; see note_pool_session_changes().
+ */
+static List *pool_session_changes = NIL;    /* in TopTransactionContext */
+
+/* These live in the transaction's memory; forget them when that goes. */
 static void recheck_request_settings(void);
 
 static void
@@ -1770,7 +1776,10 @@ safesession_xact_callback(XactEvent event, void *arg)
         event == XACT_EVENT_PREPARE ||
         event == XACT_EVENT_PARALLEL_COMMIT ||
         event == XACT_EVENT_PARALLEL_ABORT)
+    {
         unchecked_plans = NULL;
+        pool_session_changes = NIL;
+    }
 }
 
 /*
@@ -1988,15 +1997,14 @@ static LocalTransactionId settings_lock_lxid = InvalidLocalTransactionId;
  */
 static bool               settings_recheck = false;
 /*
- * A set_config() call set up in this transaction that no plan being
- * started showed, such as a PL/pgSQL expression. PL/pgSQL keeps such an
- * expression for the rest of the transaction, so a request can run it
- * again after the switch, or after a second switch once a savepoint has
- * rolled back the first, without it being set up, and read, again: the
- * hold asks for the look instead.
+ * A set_config() call was set up in this session that no plan being
+ * started showed, such as a PL/pgSQL expression or a domain's CHECK. Such
+ * a call can run again without being set up, and read, again: PL/pgSQL
+ * keeps an expression for the rest of the transaction, and PL/Perl or
+ * PL/Tcl keep a domain's CHECK, set up by domain_in(), for the rest of the
+ * session. So from then on every hold asks for the look instead.
  */
-static LocalTransactionId unread_set_config_lxid =
-    InvalidLocalTransactionId;
+static bool               unread_set_config_seen = false;
 
 /*
  * How deep the executor and utility statements are nested: 0 between
@@ -2637,13 +2645,68 @@ unheld_locked_setting_changed(struct config_generic *gen, List *prefixes)
  * too.
  */
 static bool
+session_change_on_stack(struct config_generic *gen)
+{
+    return gen->stack != NULL &&
+        (gen->stack->state == GUC_SET || gen->stack->state == GUC_SET_LOCAL);
+}
+
+static char *
+setting_name_value(const char *name)
+{
+    char   *value = GetConfigOptionByName(name, NULL, true);
+
+    return psprintf("%s=%s", name, value ? value : "");
+}
+
+/*
+ * Once a session has had a call that asks for the look, every hold asks for
+ * it (see unread_set_config_seen), so the pool's own change for the whole
+ * session made before the switch in the same transaction, such as SET
+ * statement_timeout, would be found too. It is noted with its value when
+ * the hold is taken, and the look passes it while it still has that value.
+ */
+static void
+note_pool_session_changes(void)
+{
+    struct config_generic **vars;
+    int         nvars;
+    int         i;
+    MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+    pool_session_changes = NIL;
+#if PG_VERSION_NUM >= 160000
+    vars = get_guc_variables(&nvars);
+#else
+    vars = get_guc_variables();
+    nvars = GetNumConfigOptions();
+#endif
+    for (i = 0; i < nvars; i++)
+        if (session_change_on_stack(vars[i]))
+            pool_session_changes = lappend(pool_session_changes,
+                                           setting_name_value(vars[i]->name));
+#if PG_VERSION_NUM >= 160000
+    pfree(vars);
+#endif
+    MemoryContextSwitchTo(old);
+}
+
+static bool
 session_change_made(struct config_generic *gen, List *prefixes)
 {
-    if (gen->stack == NULL ||
-        (gen->stack->state != GUC_SET && gen->stack->state != GUC_SET_LOCAL))
+    ListCell   *lc;
+    char       *now;
+
+    if (!session_change_on_stack(gen) || session_change_exempt(gen->name) ||
+        name_under_prefixes(gen->name, prefixes))
         return false;
-    return !session_change_exempt(gen->name) &&
-        !name_under_prefixes(gen->name, prefixes);
+    if (pool_session_changes == NIL)
+        return true;
+    now = setting_name_value(gen->name);
+    foreach(lc, pool_session_changes)
+        if (strcmp(lfirst(lc), now) == 0)
+            return false;
+    return true;
 }
 
 /*
@@ -3155,7 +3218,9 @@ check_role_lock(void)
             sync_held_checks();
         hold_locked_settings();
         settings_lock_lxid = lxid;
-        settings_recheck = (unread_set_config_lxid == lxid);
+        settings_recheck = unread_set_config_seen;
+        if (settings_recheck)
+            note_pool_session_changes();
         pending_new_setting[0] = '\0';
     }
 }
@@ -3626,7 +3691,7 @@ safesession_object_access(ObjectAccessType access, Oid classId,
      * whole asks for the look (recheck_request_settings()). Before the
      * switch, a call set up outside a plan, or by code a plan runs as it
      * starts, such as a partitioned table's pruning, is noted for the
-     * hold; see unread_set_config_lxid.
+     * hold; see unread_set_config_seen.
      */
     if (access == OAT_FUNCTION_EXECUTE && objectId == F_SET_CONFIG &&
         switch_done())
@@ -3646,7 +3711,7 @@ safesession_object_access(ObjectAccessType access, Oid classId,
                   current_role_is_restricted()))
                 refuse_read_set_config(&read);
             settings_recheck = true;
-            unread_set_config_lxid = current_lxid();
+            unread_set_config_seen = true;
             note_request_may_create();
         }
     }
@@ -3654,7 +3719,7 @@ safesession_object_access(ObjectAccessType access, Oid classId,
              IsTransactionState() &&
              (starting_query == NULL ||
               !plan_calls_set_config(starting_query->plannedstmt)))
-        unread_set_config_lxid = current_lxid();
+        unread_set_config_seen = true;
 
     if (access != OAT_FUNCTION_EXECUTE ||
         !safesession_block_c_functions ||

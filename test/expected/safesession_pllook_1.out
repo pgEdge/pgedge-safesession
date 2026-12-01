@@ -1,0 +1,21 @@
+-------------------------------------------------------------------------
+--
+-- pgEdge SafeSession
+--
+-- Copyright (c) 2025 - 2026, pgEdge, Inc.
+-- This software is released under The PostgreSQL License
+--
+-------------------------------------------------------------------------
+-- A set_config() call that a later request runs without it being set up
+-- again. PL/Perl keeps the input function of its result type for the
+-- whole session, so a domain's CHECK set up in one request runs again in
+-- the next one on the connection without reaching the hook. Once such a
+-- call has been seen, every later request gets the look at COMMIT.
+-- Skipped where PL/Perl is not installed (safesession_pllook_1.out).
+SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'plperl')
+    AS have_plperl \gset
+\if :have_plperl
+\else
+\echo PL/Perl is not installed; skipped
+PL/Perl is not installed; skipped
+\quit

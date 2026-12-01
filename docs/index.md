@@ -523,9 +523,10 @@ does not read, such as `INSERT`, `UPDATE`, reading a table,
 `UNION`, `GROUP BY`, a window function, `VALUES` or a
 function in `FROM`. A name passed in as a parameter is
 often known by then, so its refusal can give either
-message. Once such a call has run in a transaction, even
-one the pool made before the switch, a function's `SET`
-clause on a held name gets this message too.
+message. Once such a call has been set up on the
+connection, even one the pool made before the switch, a
+function's `SET` clause on a held name gets this message
+too, in that request and every later one.
 
 A request also cannot leave a setting change or a prepared
 statement behind for the next request on the connection,
@@ -591,16 +592,19 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   not help a function whose `SET` clause changes the role or
   a locked setting: after the switch, the role lock refuses
   it there too.
-- Each `set_config()` call that is checked when the
-  statement ends, such as `v := set_config(...)`, makes
-  SafeSession look over every setting the session has, at
-  the end of each later statement of the transaction and
-  each time a savepoint or exception block rolls back. Set
-  `response.status` with `PERFORM set_config(...)`
-  instead, which costs nothing extra. On PostgreSQL 16 and
-  later, such a call also makes the next switch on the
-  connection look over every setting; that takes longer the
-  more settings the session has, about 17 ms with 50,000.
+- A `set_config()` call that is checked when the statement
+  ends, such as `v := set_config(...)` or one in a domain's
+  `CHECK`, makes SafeSession look over every setting the
+  session has, at the end of each later statement and each
+  time a savepoint or exception block rolls back. This
+  lasts for the rest of the connection, not only the
+  transaction: PL/Perl and PL/Tcl keep a domain's `CHECK`
+  for the whole session, so it can run again in a later
+  request without being checked. Set `response.status`
+  with `PERFORM set_config(...)` instead, which costs
+  nothing extra. On PostgreSQL 16 and later each look takes
+  longer the more settings the session has, about 17 ms
+  with 50,000.
 - A new name under a locked prefix that the session gets
   some other way than by `SET` or `set_config()`, such as
   from a config reload that reaches it during a request,
@@ -611,11 +615,11 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   the name is held from then on.
 - The pool's own change to a setting for the whole session,
   made before the switch in the same transaction, is
-  refused too when the request then makes a `set_config()`
-  call that is checked when the statement ends. If the pool
-  itself made such a call before the switch, for example
-  in a PL/pgSQL function, the switch statement is refused.
-  PostgREST makes no such change.
+  refused too when the request then makes the connection's
+  first `set_config()` call that is checked when the
+  statement ends. In later requests it works, unless the
+  request changes that setting again. PostgREST makes no
+  such change.
 - A pool statement, or a statement in a function the pool
   calls, that calls `set_config()` itself and, as it
   starts, also runs a PL/pgSQL function that calls
