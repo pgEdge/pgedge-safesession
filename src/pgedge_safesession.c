@@ -2835,11 +2835,17 @@ set_clause_name(Oid funcid, bool roles, bool unheld_only)
             if (roles &&
                 (pg_strcasecmp(name, "role") == 0 ||
                  pg_strcasecmp(name, "session_authorization") == 0))
-                found = name;
+                found = pstrdup(name);
             else if (unheld_only ? name_unheld_locked(name) :
                      (list_is_set(safesession_locked_setting_prefixes) &&
                       name_under_prefixes(name, get_locked_prefixes())))
-                found = name;
+                found = pstrdup(name);
+#if PG_VERSION_NUM < 160000
+            /* malloc'd before PostgreSQL 16; ProcessGUCArray() frees them */
+            free(name);
+            if (value)
+                free(value);
+#endif
         }
     }
     ReleaseSysCache(tup);
