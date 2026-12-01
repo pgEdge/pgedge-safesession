@@ -348,7 +348,8 @@ DROP FUNCTION rw_del_arg(text);
 -- after the rule starts to apply in the same transaction. On PostgreSQL
 -- 14 to 17 a SQL function plans all its statements when it starts, so here
 -- the DELETE is planned before the GRANT that makes the caller covered.
--- WHERE true still counts as a WHERE clause.
+-- WHERE true still counts as a WHERE clause. A function called once for
+-- each row runs the same plan again, so the second call is refused too.
 -------------------------------------------------------------------------
 CREATE ROLE safesession_rw_guard NOLOGIN;
 CREATE ROLE safesession_rw_caller LOGIN;
@@ -363,8 +364,13 @@ CREATE FUNCTION rw_grant_delete_true() RETURNS void LANGUAGE sql
     GRANT safesession_rw_guard TO safesession_rw_caller;
     DELETE FROM rw_items WHERE true;
 $$;
-GRANT EXECUTE ON FUNCTION rw_grant_delete(), rw_grant_delete_true()
-    TO safesession_rw_caller;
+CREATE FUNCTION rw_delete_grant() RETURNS void LANGUAGE sql
+    SECURITY DEFINER AS $$
+    DELETE FROM rw_items;
+    GRANT safesession_rw_guard TO safesession_rw_caller;
+$$;
+GRANT EXECUTE ON FUNCTION rw_grant_delete(), rw_grant_delete_true(),
+    rw_delete_grant() TO safesession_rw_caller;
 SET pgedge_safesession.require_where_roles = 'safesession_rw_guard';
 SET SESSION AUTHORIZATION safesession_rw_caller;
 \set SHOW_CONTEXT never
@@ -376,10 +382,16 @@ BEGIN;
 SELECT rw_grant_delete_true();
 SELECT count(*) AS rows_left_where_true FROM rw_items;
 ROLLBACK;
+\set SHOW_CONTEXT never
+BEGIN;
+SELECT rw_delete_grant() FROM generate_series(1, 2);
+ROLLBACK;
+\set SHOW_CONTEXT errors
 RESET SESSION AUTHORIZATION;
 SELECT count(*) AS rows_left FROM rw_items;
 DROP FUNCTION rw_grant_delete();
 DROP FUNCTION rw_grant_delete_true();
+DROP FUNCTION rw_delete_grant();
 
 -- Cleanup
 RESET pgedge_safesession.require_where_roles;

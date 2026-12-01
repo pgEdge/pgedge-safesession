@@ -56,6 +56,7 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
+#include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/plancache.h"
@@ -1603,54 +1604,67 @@ check_where_required(Query *query, bool restricted)
  * PostgreSQL 14 to 17 a SQL function plans all its statements when it
  * starts and keeps them to itself, so a GRANT earlier in the same function
  * that makes the rule apply would otherwise let a later unfiltered DELETE
- * run. The plan is told apart by its address and two of its parts, so a
- * new plan that happens to reuse the address is not mistaken for it.
+ * run. Plans are only noted on those versions; PostgreSQL 18 plans each
+ * statement of a SQL function through the plan cache, just before it runs.
+ *
+ * A noted plan may run more than once (a SQL function called for each
+ * row), so it is kept until the transaction ends, not dropped once it has
+ * run. The plans are kept by address, so looking one up costs the same
+ * however many there are. A plan the plan cache keeps is a copy made at
+ * another address, and is never found here; an entry whose plan has been
+ * freed is replaced when a new plan takes its address, and is told apart
+ * from that new plan by two of its parts until then.
  */
 typedef struct UncheckedPlan
 {
-    PlannedStmt *stmt;
+    PlannedStmt *stmt;          /* hash key */
     Plan        *tree;
     List        *rtable;
     const char  *cmd;
 } UncheckedPlan;
 
-static List *unchecked_plans = NIL;     /* in TopTransactionContext */
+static HTAB *unchecked_plans = NULL;    /* in TopTransactionContext */
 
 static bool current_role_is_restricted(void);
 
+#if PG_VERSION_NUM < 180000
 static void
 note_unchecked_plan(PlannedStmt *stmt, const char *cmd)
 {
-    MemoryContext  old = MemoryContextSwitchTo(TopTransactionContext);
-    UncheckedPlan *plan = palloc(sizeof(UncheckedPlan));
+    UncheckedPlan *plan;
 
-    plan->stmt = stmt;
+    if (unchecked_plans == NULL)
+    {
+        HASHCTL     ctl;
+
+        ctl.keysize = sizeof(PlannedStmt *);
+        ctl.entrysize = sizeof(UncheckedPlan);
+        ctl.hcxt = TopTransactionContext;
+        unchecked_plans = hash_create("pgedge_safesession unchecked plans",
+                                      16, &ctl,
+                                      HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+    }
+    plan = hash_search(unchecked_plans, &stmt, HASH_ENTER, NULL);
     plan->tree = stmt->planTree;
     plan->rtable = stmt->rtable;
     plan->cmd = cmd;
-    unchecked_plans = lappend(unchecked_plans, plan);
-    MemoryContextSwitchTo(old);
 }
+#endif
 
 static void
 check_unchecked_plan(PlannedStmt *stmt)
 {
-    ListCell *lc;
+    UncheckedPlan *plan;
 
-    if (unchecked_plans == NIL || !IsTransactionState())
+    if (unchecked_plans == NULL || !IsTransactionState())
         return;
-    foreach(lc, unchecked_plans)
-    {
-        UncheckedPlan *plan = lfirst(lc);
-
-        if (plan->stmt == stmt && plan->tree == stmt->planTree &&
-            plan->rtable == stmt->rtable &&
-            session_requires_where())
-            refuse_unfiltered(plan->cmd, current_role_is_restricted());
-    }
+    plan = hash_search(unchecked_plans, &stmt, HASH_FIND, NULL);
+    if (plan != NULL && plan->tree == stmt->planTree &&
+        plan->rtable == stmt->rtable && session_requires_where())
+        refuse_unfiltered(plan->cmd, current_role_is_restricted());
 }
 
-/* The list lives in the transaction's memory; forget it when that goes. */
+/* The table lives in the transaction's memory; forget it when that goes. */
 static void
 safesession_xact_callback(XactEvent event, void *arg)
 {
@@ -1658,7 +1672,7 @@ safesession_xact_callback(XactEvent event, void *arg)
         event == XACT_EVENT_PREPARE ||
         event == XACT_EVENT_PARALLEL_COMMIT ||
         event == XACT_EVENT_PARALLEL_ABORT)
-        unchecked_plans = NIL;
+        unchecked_plans = NULL;
 }
 
 /*
@@ -2102,12 +2116,14 @@ safesession_planner(Query *parse, const char *query_string,
                     )
 {
     PlannedStmt *result;
+#if PG_VERSION_NUM < 180000
     const char  *unchecked = NULL;
 
     /* An unfiltered UPDATE or DELETE planned while the rule does not apply */
     if (list_is_set(safesession_require_where_roles) &&
         IsTransactionState() && !session_requires_where())
         unchecked = unfiltered_command(parse);
+#endif
 
     /* For a BEGIN ATOMIC body, which is planned but never parsed again */
     check_where_for_session(parse);
@@ -2135,8 +2151,10 @@ safesession_planner(Query *parse, const char *query_string,
 #endif
                                   );
 
+#if PG_VERSION_NUM < 180000
     if (unchecked != NULL)
         note_unchecked_plan(result, unchecked);
+#endif
     return result;
 }
 
