@@ -32,6 +32,11 @@ DROP FUNCTION IF EXISTS ss_lo_scr_drop();
 DROP FUNCTION IF EXISTS ss_lo_trig_fill();
 DROP FUNCTION IF EXISTS ss_lo_trig_cut();
 DROP MATERIALIZED VIEW IF EXISTS ss_lo_mv;
+DROP VIEW IF EXISTS ss_lo_opv;
+DROP FUNCTION IF EXISTS ss_lo_is7(int);
+DROP OPERATOR IF EXISTS === (int4, int4);
+DROP FUNCTION IF EXISTS ss_lo_rows(text);
+DROP TABLE IF EXISTS ss_lo_opt;
 DROP ROLE IF EXISTS safesession_lo_auth;
 DROP ROLE IF EXISTS safesession_lo_user;
 DROP ROLE IF EXISTS safesession_lo_reader;
@@ -542,6 +547,58 @@ BEGIN
 END $$;
 ROLLBACK;
 RESET SESSION AUTHORIZATION;
+
+-------------------------------------------------------------------------
+-- Test 20: the planner calls an operator's function on a column's
+-- statistics, with no hook on the way. In a database with an operator
+-- whose function takes a session advisory lock, the planner gets no
+-- statistics after the switch, so planning takes no lock: not for the
+-- operator in the query, in an inlined SQL function, in a view, with
+-- extended statistics or in a join. Once the operator is gone, the
+-- statistics are used again.
+-------------------------------------------------------------------------
+CREATE TABLE ss_lo_opt (a int, b int);
+INSERT INTO ss_lo_opt SELECT g % 5, g % 5 FROM generate_series(1, 1000) g;
+CREATE STATISTICS ss_lo_opt_st (mcv) ON a, b FROM ss_lo_opt;
+ANALYZE ss_lo_opt;
+CREATE FUNCTION ss_lo_rows(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+    RETURN (p -> 0 -> 'Plan' ->> 'Plan Rows')::int;
+END $$;
+CREATE OPERATOR === (LEFTARG = int4, RIGHTARG = int4,
+    FUNCTION = pg_try_advisory_lock, RESTRICT = eqsel, JOIN = eqjoinsel);
+CREATE FUNCTION ss_lo_is7(int) RETURNS bool LANGUAGE sql
+    AS 'SELECT $1 === 7';
+CREATE VIEW ss_lo_opv AS SELECT * FROM ss_lo_opt WHERE a === 7;
+GRANT SELECT ON ss_lo_opt, ss_lo_opv TO safesession_lo_user;
+GRANT EXECUTE ON FUNCTION ss_lo_rows(text) TO PUBLIC;
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+SELECT ss_lo_rows('SELECT * FROM ss_lo_opt WHERE a = 1') AS rows_guessed;
+SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE a === 7');
+SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE ss_lo_is7(a)');
+SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opv');
+SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE a === 7 AND b = 1');
+SELECT ss_lo_try('EXPLAIN SELECT * FROM ss_lo_opt x JOIN ss_lo_opt y
+                  ON x.a === y.b');
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'advisory locks';
+RESET SESSION AUTHORIZATION;
+DROP VIEW ss_lo_opv;
+DROP FUNCTION ss_lo_is7(int);
+DROP OPERATOR === (int4, int4);
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+SELECT ss_lo_rows('SELECT * FROM ss_lo_opt WHERE a = 1')
+    AS rows_from_statistics;
+COMMIT;
+RESET SESSION AUTHORIZATION;
+DROP FUNCTION ss_lo_rows(text);
+DROP TABLE ss_lo_opt;
 
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();

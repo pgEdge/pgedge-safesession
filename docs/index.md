@@ -565,7 +565,11 @@ switch, these are refused with SQLSTATE 42501:
   `pg_advisory_xact_lock_shared` or
   `pg_try_advisory_xact_lock_shared`, which let go when
   the transaction ends. The `pg_advisory_unlock` functions
-  still work.
+  still work. The planner itself calls an operator's
+  function on a column's statistics to estimate a clause,
+  so in a database that has an operator whose function
+  takes such a lock, a request is planned without
+  statistics after the switch, from default estimates.
 - A temporary object still there when the statement ends:
   a temporary table, view or sequence, or a function in
   `pg_temp`, however it was created, such as with

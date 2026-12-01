@@ -34,6 +34,7 @@
 #include "catalog/pg_depend.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_rewrite.h"
 #include "catalog/pg_type.h"
@@ -51,6 +52,11 @@
 #include "nodes/nodes.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#if PG_VERSION_NUM >= 190000
+#include "optimizer/pathnode.h"
+#else
+#include "optimizer/plancat.h"
+#endif
 #include "optimizer/planner.h"
 #include "parser/analyze.h"
 #include "parser/parse_expr.h"
@@ -72,6 +78,7 @@
 #include "utils/plancache.h"
 #include "utils/regproc.h"
 #include "utils/rel.h"
+#include "utils/selfuncs.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -4467,6 +4474,106 @@ refuse_session_advisory_lock(Oid funcid)
 }
 
 /*
+ * The planner calls an operator's function itself on the values in a
+ * column's statistics, to guess how many rows a clause keeps (such as
+ * var_eq_const() on the most common values, or an extended statistics
+ * MCV list), and that call reaches no hook. So an operator whose function
+ * takes a session advisory lock takes it while the statement is planned,
+ * even under EXPLAIN, and the lock outlives the refusal that follows. The
+ * planner may find the operator only once it has inlined a SQL function,
+ * so a look at the query before planning would miss it.
+ *
+ * So after the switch, in a database that has such an operator, the
+ * planner gets no statistics: it guesses from defaults and calls no
+ * operator. A database with no such operator plans as before.
+ */
+static get_relation_stats_hook_type prev_relation_stats_hook = NULL;
+static get_index_stats_hook_type prev_index_stats_hook = NULL;
+#if PG_VERSION_NUM >= 190000
+static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
+#else
+static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
+#endif
+static bool lock_operators_known = false;
+static bool lock_operators_exist = false;
+
+static void
+invalidate_lock_operators(Datum arg, int cacheid, uint32 hashvalue)
+{
+    lock_operators_known = false;
+}
+
+static bool
+hide_statistics(void)
+{
+    Relation    rel;
+    SysScanDesc scan;
+    HeapTuple   tup;
+
+    if (!switch_done())
+        return false;
+    if (lock_operators_known)
+        return lock_operators_exist;
+
+    /* Known first, so a change made while pg_operator is read is seen */
+    lock_operators_known = true;
+    lock_operators_exist = false;
+    rel = table_open(OperatorRelationId, AccessShareLock);
+    scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+    while (!lock_operators_exist &&
+           HeapTupleIsValid(tup = systable_getnext(scan)))
+        lock_operators_exist = is_session_advisory_lock(
+            ((Form_pg_operator) GETSTRUCT(tup))->oprcode);
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return lock_operators_exist;
+}
+
+/* Taking control with no statistics tuple leaves the column without any */
+static bool
+safesession_relation_stats(PlannerInfo *root, RangeTblEntry *rte,
+                           AttrNumber attnum, VariableStatData *vardata)
+{
+    if (hide_statistics())
+        return true;
+    return prev_relation_stats_hook &&
+        prev_relation_stats_hook(root, rte, attnum, vardata);
+}
+
+static bool
+safesession_index_stats(PlannerInfo *root, Oid indexOid,
+                        AttrNumber indexattnum, VariableStatData *vardata)
+{
+    if (hide_statistics())
+        return true;
+    return prev_index_stats_hook &&
+        prev_index_stats_hook(root, indexOid, indexattnum, vardata);
+}
+
+/* Extended statistics are read from the relation's list of them */
+#if PG_VERSION_NUM >= 190000
+static void
+safesession_build_simple_rel(PlannerInfo *root, RelOptInfo *rel,
+                             RangeTblEntry *rte)
+{
+    if (prev_build_simple_rel_hook)
+        prev_build_simple_rel_hook(root, rel, rte);
+    if (hide_statistics())
+        rel->statlist = NIL;
+}
+#else
+static void
+safesession_get_relation_info(PlannerInfo *root, Oid relationObjectId,
+                              bool inhparent, RelOptInfo *rel)
+{
+    if (prev_get_relation_info_hook)
+        prev_get_relation_info_hook(root, relationObjectId, inhparent, rel);
+    if (hide_statistics())
+        rel->statlist = NIL;
+}
+#endif
+
+/*
  * A temporary object a request leaves would be there for the next request
  * on the connection, whoever sends it: a temporary table's rows, or a
  * temporary view's or function's body, reach the next caller.
@@ -5699,6 +5806,21 @@ _PG_init(void)
                                   (Datum) 0);
     CacheRegisterSyscacheCallback(PROCOID, invalidate_set_clauses,
                                   (Datum) 0);
+
+    /* No statistics where planning could take a lock; see hide_statistics() */
+    CacheRegisterSyscacheCallback(OPEROID, invalidate_lock_operators,
+                                  (Datum) 0);
+    prev_relation_stats_hook = get_relation_stats_hook;
+    get_relation_stats_hook = safesession_relation_stats;
+    prev_index_stats_hook = get_index_stats_hook;
+    get_index_stats_hook = safesession_index_stats;
+#if PG_VERSION_NUM >= 190000
+    prev_build_simple_rel_hook = build_simple_rel_hook;
+    build_simple_rel_hook = safesession_build_simple_rel;
+#else
+    prev_get_relation_info_hook = get_relation_info_hook;
+    get_relation_info_hook = safesession_get_relation_info;
+#endif
 
     /* The role lock; see role_change_allowed() */
     RegisterSubXactCallback(safesession_subxact_callback, NULL);
