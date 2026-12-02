@@ -548,6 +548,87 @@ switch, these are refused with SQLSTATE 42501:
   turn off such a statement cache for the pool's login.
 - `ALTER ROLE` and `ALTER DATABASE ... SET` or `RESET`,
   which would change the settings of later sessions.
+- `LISTEN`, which would leave the connection listening.
+  `UNLISTEN` still works.
+- `DECLARE ... WITH HOLD`, which would leave the cursor
+  open. A cursor without `WITH HOLD` still works.
+- A function that takes an advisory lock for the session:
+  `pg_advisory_lock`, `pg_advisory_lock_shared`,
+  `pg_try_advisory_lock` and `pg_try_advisory_lock_shared`,
+  in both forms, however they are called. The lock would
+  outlast the request, so a later request on another
+  connection that asks for the same lock in a mode that
+  conflicts with it would wait or fail (shared requests do
+  not conflict with each other), until a request on that
+  connection let it go with `pg_advisory_unlock` or
+  `pg_advisory_unlock_shared`, or the pool closed the
+  connection.
+  Use `pg_advisory_xact_lock` or
+  `pg_try_advisory_xact_lock`, or for a shared lock
+  `pg_advisory_xact_lock_shared` or
+  `pg_try_advisory_xact_lock_shared`, which let go when
+  the transaction ends. The `pg_advisory_unlock` functions
+  still work. The planner itself calls an operator's
+  function on a column's statistics to estimate a clause,
+  so in a database that has an operator whose function
+  takes such a lock, a request is planned without
+  statistics after the switch, from default estimates.
+  Any role that can create an operator can cause this,
+  which needs only `CREATE` on a schema (`PUBLIC` has it on
+  `public` in PostgreSQL 14 and earlier). The server log
+  names the operator, once per backend. To find such
+  operators:
+
+    ```sql
+    SELECT o.oid::regoperator AS operator, o.oprcode
+    FROM pg_operator o JOIN pg_proc p ON p.oid = o.oprcode
+    WHERE p.pronamespace = 'pg_catalog'::regnamespace
+      AND p.proname IN ('pg_advisory_lock',
+                        'pg_advisory_lock_shared',
+                        'pg_try_advisory_lock',
+                        'pg_try_advisory_lock_shared');
+    ```
+
+- A temporary object still there when the statement ends:
+  a temporary table, view or sequence, or a function in
+  `pg_temp`, however it was created, such as with
+  `CREATE TABLE AS`, `SELECT ... INTO TEMP` or with
+  `pg_temp` first in `search_path`. Its rows or its body
+  would reach the next request, whoever sends it. The
+  statement is refused when it ends, so what it wrote is
+  undone, and an exception block in it cannot catch the
+  error. `COMMIT` looks again at every object the
+  transaction created, so one a later statement or an
+  `AFTER` trigger cut loose, such as a partition it
+  detached, an inheritance child it took out with `NO
+  INHERIT` or a sequence no longer `OWNED BY` the table,
+  is refused there.
+
+A temporary table created with `ON COMMIT DROP` is dropped
+at commit, so it may stay until then, and so may everything
+that depends on it directly, which PostgreSQL drops with it:
+its indexes, constraints and sequences, its partitions and
+inheritance children, a function in `pg_temp` that takes
+its row type, and a temporary view that reads it. A
+temporary view that reads no such table is refused, even
+when one of its other rules, such as `ON INSERT`, writes to
+one. So is a table with a column of that row type:
+PostgreSQL drops only the column, and the table stays.
+
+`ON COMMIT DELETE ROWS` is refused, though no rows outlast
+the request. The table itself stays, and PostgreSQL looks
+in the temporary schema first for table and type names
+unless `search_path` names `pg_temp` later on, which most
+functions with their own `search_path` do not. An empty
+table named like one of the database's, with a rule or a
+trigger on it, would then take the next request's rows or
+claims, or run code as its role.
+
+An object the request drops again before the statement
+ends, such as a scratch table a function creates, uses and
+drops, or the tables `REFRESH MATERIALIZED VIEW
+CONCURRENTLY` makes for itself, leaves nothing and is not
+refused.
 
 The next request on the connection then works as usual. A
 read-only request keeps the read-only error where the
@@ -638,18 +719,24 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   `set_config()` call that is checked when the statement
   ends. Otherwise the change stays for the next request.
   Use `SET LOCAL pg_trgm.similarity_threshold` instead.
-- Other things that can outlast a request are not refused:
-  `LISTEN`, a temporary table, a cursor `WITH HOLD`, an
-  advisory lock taken for the session, or the state of
-  `random()`, which `SET LOCAL seed` or `setseed()` can
-  set. A custom setting outside the locked prefixes, such
+- The state of `random()` can outlast a request and is not
+  refused: `SET LOCAL seed` sets it as well as `setseed()`,
+  so refusing `setseed()` alone would not help. Do not use
+  `random()` for anything secret; `gen_random_uuid()` does
+  not depend on it. Nor are `lastval()` and `currval()`:
+  the next request on the connection gets the last value a
+  sequence gave this one. Take the value from `nextval()`
+  or `RETURNING` instead. A custom setting outside the locked
+  prefixes, such
   as `app.owner`, that a request sets for the first time,
   even with `SET LOCAL`, stays defined for the session
   with an empty value: on the next request,
   `current_setting('app.owner', true)` gives an empty
   string, not null. PostgreSQL does this, and `NULLIF(...,
   '')` reads both the same. PL/Perl's `%_SHARED` and
-  PL/Python's `GD` and `SD` also outlast a request.
+  PL/Python's `GD` and `SD` also outlast a request, and so
+  do rows a request inserts into a temporary table that
+  the pool created before the switch and keeps.
 - `DISCARD TEMP`, `DISCARD PLANS`, `DISCARD SEQUENCES` and
   `UNLISTEN` are allowed after the switch on purpose. They
   drop what the connection holds rather than leave

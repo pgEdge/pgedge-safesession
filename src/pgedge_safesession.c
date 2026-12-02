@@ -23,13 +23,20 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_depend.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_rewrite.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 /* ExplainState, referenced only by the PostgreSQL 19 planner_hook below. */
@@ -45,6 +52,11 @@
 #include "nodes/nodes.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#if PG_VERSION_NUM >= 190000
+#include "optimizer/pathnode.h"
+#else
+#include "optimizer/plancat.h"
+#endif
 #include "optimizer/planner.h"
 #include "parser/analyze.h"
 #include "parser/parse_expr.h"
@@ -64,7 +76,10 @@
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/plancache.h"
+#include "utils/regproc.h"
 #include "utils/rel.h"
+#include "utils/selfuncs.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
@@ -1773,15 +1788,46 @@ typedef struct PoolSessionChange
 
 static List *pool_session_changes = NIL;    /* in TopTransactionContext */
 
+/*
+ * A temporary object a request creates after the switch; see
+ * note_temp_object().
+ */
+typedef struct TempObject
+{
+    Oid         classId;
+    Oid         objectId;
+    int32       subId;
+    bool        dropped_table;  /* a table created ON COMMIT DROP */
+} TempObject;
+
+/* Every one created after the switch in this transaction */
+static List              *temp_noted = NIL;
+/* Those not judged yet, in creation order */
+static List              *temp_created = NIL;
+/* Allowed to stay, as last judged: ON COMMIT DROP tables and their parts */
+static List              *temp_kept = NIL;
+/*
+ * ONCOMMIT_DROP while a CREATE TABLE or CREATE TABLE AS ... ON COMMIT DROP
+ * runs at this level, until it creates its table; ONCOMMIT_NOOP otherwise.
+ */
+static OnCommitAction     temp_on_commit = ONCOMMIT_NOOP;
+
 /* These live in the transaction's memory; forget them when that goes. */
 static void recheck_request_settings(void);
+static void check_temp_leftovers(bool final);
+static void note_temp_object(Oid classId, Oid objectId, int subId);
+static bool is_session_advisory_lock(Oid funcid);
+static void refuse_session_advisory_lock(Oid funcid);
 
 static void
 safesession_xact_callback(XactEvent event, void *arg)
 {
     /* The role lock's last look, after deferred triggers and cursors */
     if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
+    {
         recheck_request_settings();
+        check_temp_leftovers(true);
+    }
     if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
         event == XACT_EVENT_PREPARE ||
         event == XACT_EVENT_PARALLEL_COMMIT ||
@@ -1789,6 +1835,10 @@ safesession_xact_callback(XactEvent event, void *arg)
     {
         unchecked_plans = NULL;
         pool_session_changes = NIL;
+        temp_noted = NIL;
+        temp_created = NIL;
+        temp_kept = NIL;
+        temp_on_commit = ONCOMMIT_NOOP;
     }
 }
 
@@ -3536,6 +3586,11 @@ safesession_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 #endif
                         )
 {
+    OnCommitAction saved_on_commit = temp_on_commit;
+
+    /* Only CREATE TABLE AS creates its table here; see note_temp_object() */
+    if (queryDesc->dest == NULL || queryDesc->dest->mydest != DestIntoRel)
+        temp_on_commit = ONCOMMIT_NOOP;
     exec_nesting_level++;
     PG_TRY();
     {
@@ -3555,6 +3610,7 @@ safesession_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
     PG_FINALLY();
     {
         exec_nesting_level--;
+        temp_on_commit = saved_on_commit;
     }
     PG_END_TRY();
 
@@ -3562,12 +3618,22 @@ safesession_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
     {
         check_role_lock();
         recheck_request_settings();
+        /*
+         * A write's AFTER triggers run in ExecutorFinish, and may drop what
+         * its BEFORE triggers made, so it is judged there.
+         */
+        if (queryDesc->operation == CMD_SELECT &&
+            !queryDesc->plannedstmt->hasModifyingCTE)
+            check_temp_leftovers(false);
     }
 }
 
 static void
 safesession_ExecutorFinish(QueryDesc *queryDesc)
 {
+    OnCommitAction saved_on_commit = temp_on_commit;
+
+    temp_on_commit = ONCOMMIT_NOOP;
     exec_nesting_level++;
     PG_TRY();
     {
@@ -3579,6 +3645,7 @@ safesession_ExecutorFinish(QueryDesc *queryDesc)
     PG_FINALLY();
     {
         exec_nesting_level--;
+        temp_on_commit = saved_on_commit;
     }
     PG_END_TRY();
 
@@ -3587,6 +3654,7 @@ safesession_ExecutorFinish(QueryDesc *queryDesc)
     {
         check_role_lock();
         recheck_request_settings();
+        check_temp_leftovers(false);
     }
 }
 
@@ -3832,6 +3900,25 @@ safesession_object_access(ObjectAccessType access, Oid classId,
              (starting_query == NULL ||
               !plan_calls_set_config(starting_query->plannedstmt)))
         unread_set_config_seen = true;
+
+    /*
+     * After the switch; see note_temp_object(). An ON COMMIT DROP table the
+     * pool creates before it is noted too, so the request can add to it.
+     */
+    if (access == OAT_POST_CREATE &&
+        (switch_done() ||
+         (temp_on_commit == ONCOMMIT_DROP && IsTransactionState())))
+        note_temp_object(classId, objectId, subId);
+
+    /*
+     * After the switch; see is_session_advisory_lock(). A read-only request
+     * that refuses the call below keeps its own error.
+     */
+    if (access == OAT_FUNCTION_EXECUTE && is_session_advisory_lock(objectId) &&
+        switch_done() &&
+        !(safesession_block_c_functions && current_role_is_restricted() &&
+          function_is_blocked(objectId, NULL)))
+        refuse_session_advisory_lock(objectId);
 
     if (access != OAT_FUNCTION_EXECUTE ||
         !safesession_block_c_functions ||
@@ -4255,13 +4342,17 @@ refuse_unheld_in_utility(Node *parsetree)
  * After the switch, a utility statement that would leave something for the
  * next request on the connection, or for later sessions: SET or RESET for
  * the whole session (settings under a locked prefix are the hold's, above),
- * PREPARE, DEALLOCATE, and ALTER ROLE or ALTER DATABASE ... SET or RESET.
+ * PREPARE, DEALLOCATE, ALTER ROLE or ALTER DATABASE ... SET or RESET,
+ * LISTEN, and DECLARE ... WITH HOLD. A temporary object and a session
+ * advisory lock are refused elsewhere; see note_temp_object() and
+ * refuse_session_advisory_lock().
  */
 static void
 refuse_leftover(Node *parsetree)
 {
     const char *what;
     const char *why;
+    const char *hint = NULL;
 
     switch (nodeTag(parsetree))
     {
@@ -4308,6 +4399,22 @@ refuse_leftover(Node *parsetree)
             what = "ALTER DATABASE ... SET or RESET";
             why = "It would change the settings of later sessions.";
             break;
+        case T_ListenStmt:
+            what = "LISTEN";
+            why = "The connection would stay listening for the next request.";
+            hint = "Listen on a connection of your own, not on one the pool"
+                " shares.";
+            break;
+        case T_DeclareCursorStmt:
+            if ((((DeclareCursorStmt *) parsetree)->options &
+                 CURSOR_OPT_HOLD) == 0)
+                return;
+            what = "DECLARE ... WITH HOLD";
+            why = "The cursor would stay open for the next request on the"
+                " connection.";
+            hint = "Declare the cursor without WITH HOLD, so that it closes"
+                " when the transaction ends.";
+            break;
         default:
             return;
     }
@@ -4316,9 +4423,599 @@ refuse_leftover(Node *parsetree)
              errmsg("cannot run %s after the role switch in this"
                     " transaction", what),
              errdetail("%s", why),
+             hint ? errhint("%s", hint) :
              errhint("pgedge_safesession refuses this after a delegating"
                      " role (pgedge_safesession.delegating_roles) switches"
                      " role, so a request leaves nothing behind.")));
+}
+
+/*
+ * After the switch, a session advisory lock would stay held for the next
+ * request on the connection, and block other connections that want the
+ * same lock until something on the connection lets it go.
+ * The functions that take one are refused when they are set up, as
+ * set_config() is in safesession_object_access(), so the lock is never
+ * taken. The pg_advisory_xact_lock() family, which lets go when the
+ * transaction ends, and the pg_advisory_unlock() family still work.
+ */
+static bool
+is_session_advisory_lock(Oid funcid)
+{
+    switch (funcid)
+    {
+        case F_PG_ADVISORY_LOCK_INT8:
+        case F_PG_ADVISORY_LOCK_INT4_INT4:
+        case F_PG_ADVISORY_LOCK_SHARED_INT8:
+        case F_PG_ADVISORY_LOCK_SHARED_INT4_INT4:
+        case F_PG_TRY_ADVISORY_LOCK_INT8:
+        case F_PG_TRY_ADVISORY_LOCK_INT4_INT4:
+        case F_PG_TRY_ADVISORY_LOCK_SHARED_INT8:
+        case F_PG_TRY_ADVISORY_LOCK_SHARED_INT4_INT4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void
+refuse_session_advisory_lock(Oid funcid)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+             errmsg("cannot take a session advisory lock with %s after the"
+                    " role switch in this transaction",
+                    format_procedure(funcid)),
+             errdetail("The lock would stay held for the next request on"
+                       " the connection."),
+             errhint("Use the transaction form, such as"
+                     " pg_advisory_xact_lock() or"
+                     " pg_advisory_xact_lock_shared(), which lets go of"
+                     " the lock when the transaction ends.")));
+}
+
+/*
+ * The planner calls an operator's function itself on the values in a
+ * column's statistics, to guess how many rows a clause keeps (such as
+ * var_eq_const() on the most common values, or an extended statistics
+ * MCV list), and that call reaches no hook. So an operator whose function
+ * takes a session advisory lock takes it while the statement is planned,
+ * even under EXPLAIN, and the lock outlives the refusal that follows. The
+ * planner may find the operator only once it has inlined a SQL function,
+ * so a look at the query before planning would miss it.
+ *
+ * So after the switch, in a database that has such an operator, the
+ * planner gets no statistics: it guesses from defaults and calls no
+ * operator. A database with no such operator plans as before. Any role
+ * that can create an operator can do this to every request, so the
+ * server log names the operator, once per backend for each one found.
+ */
+static get_relation_stats_hook_type prev_relation_stats_hook = NULL;
+static get_index_stats_hook_type prev_index_stats_hook = NULL;
+#if PG_VERSION_NUM >= 190000
+static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
+#else
+static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
+#endif
+static bool lock_operators_known = false;
+static bool lock_operators_exist = false;
+static uint64 lock_operators_generation = 0;
+static Oid  lock_operator_logged = InvalidOid;
+
+static void
+invalidate_lock_operators(Datum arg, int cacheid, uint32 hashvalue)
+{
+    lock_operators_known = false;
+    lock_operators_generation++;
+}
+
+static bool
+hide_statistics(void)
+{
+    Relation    rel;
+    SysScanDesc scan;
+    HeapTuple   tup;
+    Oid         found = InvalidOid;
+    uint64      generation = lock_operators_generation;
+
+    if (!switch_done())
+        return false;
+    if (lock_operators_known)
+        return lock_operators_exist;
+
+    /*
+     * Known only once the scan has finished with no change to pg_operator
+     * while it ran. A cancel or statement_timeout can end the scan with an
+     * error, and the next planning must then look again rather than plan
+     * with statistics.
+     */
+    rel = table_open(OperatorRelationId, AccessShareLock);
+    scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+    while (!OidIsValid(found) &&
+           HeapTupleIsValid(tup = systable_getnext(scan)))
+    {
+        Form_pg_operator op = (Form_pg_operator) GETSTRUCT(tup);
+
+        if (is_session_advisory_lock(op->oprcode))
+            found = op->oid;
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    lock_operators_exist = OidIsValid(found);
+    lock_operators_known = generation == lock_operators_generation;
+    if (lock_operators_exist && found != lock_operator_logged)
+    {
+        lock_operator_logged = found;
+        ereport(LOG,
+                (errmsg("pgedge_safesession: requests after the role switch"
+                        " are planned without statistics, because operator"
+                        " %s takes a session advisory lock",
+                        format_operator(found)),
+                 errhint("Drop the operator to plan with statistics"
+                         " again.")));
+    }
+    return lock_operators_exist;
+}
+
+/* Taking control with no statistics tuple leaves the column without any */
+static bool
+safesession_relation_stats(PlannerInfo *root, RangeTblEntry *rte,
+                           AttrNumber attnum, VariableStatData *vardata)
+{
+    if (hide_statistics())
+        return true;
+    return prev_relation_stats_hook &&
+        prev_relation_stats_hook(root, rte, attnum, vardata);
+}
+
+static bool
+safesession_index_stats(PlannerInfo *root, Oid indexOid,
+                        AttrNumber indexattnum, VariableStatData *vardata)
+{
+    if (hide_statistics())
+        return true;
+    return prev_index_stats_hook &&
+        prev_index_stats_hook(root, indexOid, indexattnum, vardata);
+}
+
+/* Extended statistics are read from the relation's list of them */
+#if PG_VERSION_NUM >= 190000
+static void
+safesession_build_simple_rel(PlannerInfo *root, RelOptInfo *rel,
+                             RangeTblEntry *rte)
+{
+    if (prev_build_simple_rel_hook)
+        prev_build_simple_rel_hook(root, rel, rte);
+    if (hide_statistics())
+        rel->statlist = NIL;
+}
+#else
+static void
+safesession_get_relation_info(PlannerInfo *root, Oid relationObjectId,
+                              bool inhparent, RelOptInfo *rel)
+{
+    if (prev_get_relation_info_hook)
+        prev_get_relation_info_hook(root, relationObjectId, inhparent, rel);
+    if (hide_statistics())
+        rel->statlist = NIL;
+}
+#endif
+
+/*
+ * A temporary object a request leaves would be there for the next request
+ * on the connection, whoever sends it: a temporary table's rows, or a
+ * temporary view's or function's body, reach the next caller.
+ *
+ * So after the switch, each object created in the session's temporary
+ * schema is noted (note_temp_object()), and when the statement ends
+ * (check_temp_leftovers()) one that is still there is refused, which rolls
+ * the transaction back. An object the request drops again, such as a
+ * temporary table a function creates, uses and drops, or the ones REFRESH
+ * MATERIALIZED VIEW CONCURRENTLY makes for itself, leaves nothing and is
+ * not refused. Before COMMIT, every object noted in the transaction is
+ * judged again from the start, as the catalog then stands, so one that a
+ * later statement, or an AFTER trigger of the same one, cut loose from its
+ * table, such as a partition it detached, is refused too.
+ *
+ * A temporary table created with ON COMMIT DROP is dropped at commit, so
+ * it may stay until then, and so may everything that depends on it
+ * directly, which PostgreSQL drops with it: its TOAST table, indexes,
+ * constraints, row type and sequences, its partitions and inheritance
+ * children, and a function that takes its row type. Such a table is told
+ * from its CREATE TABLE or CREATE TABLE AS statement, since PostgreSQL does
+ * not store the ON COMMIT action in the catalog: temp_on_commit holds the
+ * action while the statement runs, and the first table it creates takes
+ * it. Statements nested inside it, such as a function the query of CREATE
+ * TABLE AS calls, run with no action, so a table they create is judged on
+ * its own. Only a direct dependency counts, or, for a view, one of its
+ * rules': a temporary view on the table reads it through its rule, which
+ * is part of the view, so it goes with the table and may stay too.
+ *
+ * ON COMMIT DELETE ROWS is not enough, though its rows go. The table
+ * stays, and PostgreSQL looks in the temporary schema first for table and
+ * type names unless search_path names pg_temp later on, which most
+ * functions with their own search_path do not. So an empty
+ * table named like one of the database's, with a rule or a trigger on it,
+ * which have no schema and are never noted here, would take the next
+ * request's rows, or its claims, or run code as its role.
+ */
+
+/* The namespace, and for a relation its kind, of a new catalog row */
+static Oid
+new_object_namespace(Oid classId, Oid objectId, char *relkind)
+{
+    AttrNumber  nspattr;
+    Relation    rel;
+    ScanKeyData key;
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    Oid         nsp = InvalidOid;
+
+    *relkind = '\0';
+    if (!is_objectclass_supported(classId))
+        return InvalidOid;
+    nspattr = get_object_attnum_namespace(classId);
+    if (nspattr == InvalidAttrNumber)
+        return InvalidOid;
+
+    /*
+     * SnapshotSelf, since the row was inserted by the command that is
+     * running, which a catalog snapshot does not see yet.
+     */
+    rel = table_open(classId, AccessShareLock);
+    ScanKeyInit(&key, get_object_attnum_oid(classId),
+                BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(objectId));
+    scan = systable_beginscan(rel, get_object_oid_index(classId), true,
+                              SnapshotSelf, 1, &key);
+    tuple = systable_getnext(scan);
+    if (HeapTupleIsValid(tuple))
+    {
+        bool    isnull;
+        Datum   datum = heap_getattr(tuple, nspattr,
+                                     RelationGetDescr(rel), &isnull);
+
+        if (!isnull)
+            nsp = DatumGetObjectId(datum);
+        if (classId == RelationRelationId)
+            *relkind = ((Form_pg_class) GETSTRUCT(tuple))->relkind;
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return nsp;
+}
+
+static void
+note_temp_object(Oid classId, Oid objectId, int subId)
+{
+    char            relkind;
+    Oid             nsp;
+    TempObject     *obj;
+    MemoryContext   old;
+    bool            dropped_table;
+
+    nsp = new_object_namespace(classId, objectId, &relkind);
+    if (!OidIsValid(nsp) || !isTempOrTempToastNamespace(nsp))
+        return;
+    dropped_table = temp_on_commit == ONCOMMIT_DROP && subId == 0 &&
+        isTempNamespace(nsp) &&
+        (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE);
+    /* Before the switch, only the table itself; see the call */
+    if (!dropped_table && !switch_done())
+        return;
+
+    old = MemoryContextSwitchTo(TopTransactionContext);
+    obj = palloc(sizeof(TempObject));
+    obj->classId = classId;
+    obj->objectId = objectId;
+    obj->subId = subId;
+    obj->dropped_table = dropped_table;
+    if (dropped_table)
+    {
+        temp_on_commit = ONCOMMIT_NOOP;
+        temp_kept = lappend(temp_kept, obj);
+    }
+    else
+        temp_created = lappend(temp_created, obj);
+    temp_noted = lappend(temp_noted, obj);
+    MemoryContextSwitchTo(old);
+}
+
+/* Is this catalog row still there, as this transaction sees it? */
+static bool
+temp_object_exists(Oid classId, Oid objectId)
+{
+    Relation    rel;
+    ScanKeyData key;
+    SysScanDesc scan;
+    bool        found;
+
+    rel = table_open(classId, AccessShareLock);
+    ScanKeyInit(&key, get_object_attnum_oid(classId),
+                BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(objectId));
+    scan = systable_beginscan(rel, get_object_oid_index(classId), true,
+                              SnapshotSelf, 1, &key);
+    found = HeapTupleIsValid(systable_getnext(scan));
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+/* Is this column still there, and not dropped, as this transaction sees it? */
+static bool
+temp_column_exists(Oid relid, int32 attnum)
+{
+    Relation    rel;
+    ScanKeyData key[2];
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    bool        found = false;
+
+    rel = table_open(AttributeRelationId, AccessShareLock);
+    ScanKeyInit(&key[0], Anum_pg_attribute_attrelid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(relid));
+    ScanKeyInit(&key[1], Anum_pg_attribute_attnum, BTEqualStrategyNumber,
+                F_INT2EQ, Int16GetDatum((int16) attnum));
+    scan = systable_beginscan(rel, AttributeRelidNumIndexId, true,
+                              SnapshotSelf, 2, key);
+    tuple = systable_getnext(scan);
+    if (HeapTupleIsValid(tuple))
+        found = !((Form_pg_attribute) GETSTRUCT(tuple))->attisdropped;
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+/*
+ * A list scan: temp_kept holds only the ON COMMIT DROP tables made in this
+ * transaction and their parts, usually a few entries.
+ */
+static TempObject *
+temp_kept_object(Oid classId, Oid objectId)
+{
+    ListCell   *lc;
+
+    foreach(lc, temp_kept)
+    {
+        TempObject *kept = lfirst(lc);
+
+        if (kept->classId == classId && kept->objectId == objectId)
+            return kept;
+    }
+    return NULL;
+}
+
+/*
+ * The table a row type, or an array of one, belongs to. A table the pool
+ * creates ON COMMIT DROP before the switch is noted without these types,
+ * which PostgreSQL makes first and drops with the table.
+ */
+static Oid
+temp_type_relation(Oid typid)
+{
+    Oid         elem = get_element_type(typid);
+
+    return get_typ_typrelid(OidIsValid(elem) ? elem : typid);
+}
+
+/* Does this object depend directly on a kept object? */
+static bool
+temp_depends_on_kept(Oid classId, Oid objectId)
+{
+    Relation    rel;
+    ScanKeyData key[2];
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    bool        found = false;
+
+    rel = table_open(DependRelationId, AccessShareLock);
+    ScanKeyInit(&key[0], Anum_pg_depend_classid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(classId));
+    ScanKeyInit(&key[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(objectId));
+    scan = systable_beginscan(rel, DependDependerIndexId, true,
+                              SnapshotSelf, 2, key);
+    while (!found && HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Form_pg_depend  dep = (Form_pg_depend) GETSTRUCT(tuple);
+
+        /*
+         * A column's own dependency, such as on a kept table's row type,
+         * drops only the column and leaves the table in place.
+         */
+        if (dep->objsubid != 0)
+            continue;
+        if (temp_kept_object(dep->refclassid, dep->refobjid) != NULL ||
+            (dep->refclassid == TypeRelationId &&
+             temp_kept_object(RelationRelationId,
+                              temp_type_relation(dep->refobjid)) != NULL))
+            found = true;
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+/*
+ * Does PostgreSQL drop obj with a kept object at commit? It does when obj
+ * depends on it directly, and, for a view, when its ON SELECT (_RETURN)
+ * rule does: that rule records the tables the view reads and is part of
+ * the view, so dropping the table drops the view too. Any other rule is
+ * dropped on its own and leaves the view in place.
+ */
+static bool
+temp_object_part_of_kept(TempObject *obj)
+{
+    Relation    rel;
+    ScanKeyData key;
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    bool        found;
+
+    found = temp_depends_on_kept(obj->classId, obj->objectId);
+    if (found || obj->classId != RelationRelationId)
+        return found;
+
+    rel = table_open(RewriteRelationId, AccessShareLock);
+    ScanKeyInit(&key, Anum_pg_rewrite_ev_class, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(obj->objectId));
+    scan = systable_beginscan(rel, RewriteRelRulenameIndexId, true,
+                              SnapshotSelf, 1, &key);
+    while (!found && HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Form_pg_rewrite rule = (Form_pg_rewrite) GETSTRUCT(tuple);
+
+        if (rule->ev_type - '0' == CMD_SELECT)
+            found = temp_depends_on_kept(RewriteRelationId, rule->oid);
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+/*
+ * When a statement ends, refuse a temporary object it created after the
+ * switch that is still there and may not stay. Before COMMIT (final),
+ * judge every object the transaction created again, from the tables with
+ * their own ON COMMIT action, as the catalog now stands.
+ */
+static void
+check_temp_leftovers(bool final)
+{
+    List       *left = NIL;
+    bool        progress = true;
+
+    if (!IsTransactionState())
+        return;
+    if (final)
+    {
+        ListCell       *lc;
+        MemoryContext   old;
+
+        if (temp_noted == NIL)
+            return;
+        old = MemoryContextSwitchTo(TopTransactionContext);
+        list_free(temp_kept);
+        temp_kept = NIL;
+        foreach(lc, temp_noted)
+        {
+            TempObject *obj = lfirst(lc);
+
+            if (obj->dropped_table)
+                temp_kept = lappend(temp_kept, obj);
+            else
+                left = lappend(left, obj);
+        }
+        MemoryContextSwitchTo(old);
+    }
+    else
+    {
+        if (temp_created == NIL)
+            return;
+        left = temp_created;
+    }
+    temp_created = NIL;
+
+    /*
+     * An object can be part of one that is itself part of the table, such
+     * as a TOAST table's index, and the catalog may list them in either
+     * order, so go round until nothing more is found to be kept.
+     */
+    while (progress && left != NIL)
+    {
+        List       *still = NIL;
+        ListCell   *lc;
+
+        progress = false;
+        foreach(lc, left)
+        {
+            TempObject *obj = lfirst(lc);
+            TempObject *kept;
+
+            if (!temp_object_exists(obj->classId, obj->objectId))
+                continue;
+            /* A column added to a table: judged with the table */
+            if (obj->subId != 0)
+            {
+                if (!temp_column_exists(obj->objectId, obj->subId))
+                    continue;
+                kept = temp_kept_object(obj->classId, obj->objectId);
+                if (kept == NULL)
+                    still = lappend(still, obj);
+                continue;
+            }
+            if (temp_object_part_of_kept(obj))
+            {
+                MemoryContext old =
+                    MemoryContextSwitchTo(TopTransactionContext);
+
+                temp_kept = lappend(temp_kept, obj);
+                MemoryContextSwitchTo(old);
+                progress = true;
+            }
+            else
+                still = lappend(still, obj);
+        }
+        /* The cells only; the objects stay in temp_noted */
+        list_free(left);
+        left = still;
+    }
+
+    if (left != NIL)
+    {
+        TempObject     *obj = linitial(left);
+        ObjectAddress   addr;
+        char           *desc;
+        ListCell       *lc;
+
+        /* Name the table or view, not the row type made before it */
+        foreach(lc, left)
+        {
+            TempObject *rel = lfirst(lc);
+
+            if (rel->classId == RelationRelationId && rel->subId == 0)
+            {
+                obj = rel;
+                break;
+            }
+        }
+
+        ObjectAddressSubSet(addr, obj->classId, obj->objectId, obj->subId);
+        desc = getObjectDescription(&addr, true);
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("cannot leave a temporary object after the role"
+                        " switch in this transaction"),
+                 errdetail("%s would stay on the connection for the next"
+                           " request.",
+                           desc ? desc : "A temporary object"),
+                 errhint("Create a temporary table with ON COMMIT DROP, or"
+                         " drop the object before the statement ends.")));
+    }
+}
+
+/* ONCOMMIT_DROP for a statement that creates a table ON COMMIT DROP */
+static OnCommitAction
+statement_on_commit(Node *parsetree)
+{
+    OnCommitAction action = ONCOMMIT_NOOP;
+
+    /* EXPLAIN ANALYZE CREATE TABLE AS runs the statement it explains */
+    if (IsA(parsetree, ExplainStmt))
+    {
+        Node *query = ((ExplainStmt *) parsetree)->query;
+
+        if (query != NULL && IsA(query, Query) &&
+            ((Query *) query)->commandType == CMD_UTILITY)
+            parsetree = ((Query *) query)->utilityStmt;
+    }
+    if (parsetree == NULL)
+        return ONCOMMIT_NOOP;
+    if (IsA(parsetree, CreateStmt))
+        action = ((CreateStmt *) parsetree)->oncommit;
+    else if (IsA(parsetree, CreateTableAsStmt) &&
+             ((CreateTableAsStmt *) parsetree)->objtype == OBJECT_TABLE &&
+             ((CreateTableAsStmt *) parsetree)->into != NULL)
+        action = ((CreateTableAsStmt *) parsetree)->into->onCommit;
+    return action == ONCOMMIT_DROP ? ONCOMMIT_DROP : ONCOMMIT_NOOP;
 }
 
 /*
@@ -4346,6 +5043,7 @@ safesession_ProcessUtility(PlannedStmt *pstmt,
 {
     Node *parsetree = pstmt->utilityStmt;
     bool  restricted = false;
+    OnCommitAction saved_on_commit;
     /*
      * The role lock never refuses transaction control: refusing COMMIT
      * would leave the pool's connection in an aborted transaction.
@@ -4656,7 +5354,14 @@ safesession_ProcessUtility(PlannedStmt *pstmt,
         OidIsValid(role_lock_role))
         context = PROCESS_UTILITY_QUERY;
 
-    /* Chain to previous hook or standard function, counting the nesting */
+    /*
+     * Chain to previous hook or standard function, counting the nesting.
+     * A statement nested in this one, such as a subcommand or one a
+     * function runs, has its own ON COMMIT action; see note_temp_object().
+     */
+    saved_on_commit = temp_on_commit;
+    temp_on_commit = parsetree != NULL ?
+        statement_on_commit(parsetree) : ONCOMMIT_NOOP;
     exec_nesting_level++;
     PG_TRY();
     {
@@ -4672,6 +5377,7 @@ safesession_ProcessUtility(PlannedStmt *pstmt,
     PG_FINALLY();
     {
         exec_nesting_level--;
+        temp_on_commit = saved_on_commit;
     }
     PG_END_TRY();
 
@@ -4680,7 +5386,10 @@ safesession_ProcessUtility(PlannedStmt *pstmt,
     {
         check_role_lock();
         if (exec_nesting_level == 0)
+        {
             recheck_request_settings();
+            check_temp_leftovers(false);
+        }
     }
 
     /*
@@ -5131,6 +5840,21 @@ _PG_init(void)
                                   (Datum) 0);
     CacheRegisterSyscacheCallback(PROCOID, invalidate_set_clauses,
                                   (Datum) 0);
+
+    /* No statistics where planning could take a lock; see hide_statistics() */
+    CacheRegisterSyscacheCallback(OPEROID, invalidate_lock_operators,
+                                  (Datum) 0);
+    prev_relation_stats_hook = get_relation_stats_hook;
+    get_relation_stats_hook = safesession_relation_stats;
+    prev_index_stats_hook = get_index_stats_hook;
+    get_index_stats_hook = safesession_index_stats;
+#if PG_VERSION_NUM >= 190000
+    prev_build_simple_rel_hook = build_simple_rel_hook;
+    build_simple_rel_hook = safesession_build_simple_rel;
+#else
+    prev_get_relation_info_hook = get_relation_info_hook;
+    get_relation_info_hook = safesession_get_relation_info;
+#endif
 
     /* The role lock; see role_change_allowed() */
     RegisterSubXactCallback(safesession_subxact_callback, NULL);

@@ -51,6 +51,14 @@ and this project adheres to
   `ALTER DATABASE ... SET` or `RESET` are refused with
   SQLSTATE 42501, or with the read-only error where a
   read-only request already got it (see Role Lock)
+- After the role switch, a request cannot leave a
+  temporary object, a listener, a cursor `WITH HOLD` or a
+  session advisory lock for the next request on the
+  connection: `LISTEN`, `DECLARE ... WITH HOLD`, the
+  session advisory lock functions, and a temporary object
+  still there when the statement ends are refused with
+  SQLSTATE 42501. A temporary table with `ON COMMIT DROP`
+  is allowed (see Role Lock)
 - A `set_config()` call of a request setting that
   SafeSession cannot read before it runs, such as one whose
   setting name is built at run time, is refused with its
