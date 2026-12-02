@@ -1,0 +1,22 @@
+-------------------------------------------------------------------------
+--
+-- pgEdge SafeSession
+--
+-- Copyright (c) 2025 - 2026, pgEdge, Inc.
+-- This software is released under The PostgreSQL License
+--
+-------------------------------------------------------------------------
+-- The pool's own change for the whole session to a placeholder setting,
+-- made before the switch, still passes once the look is on for the
+-- connection when the request loads the library that defines the
+-- setting for real. PostgreSQL then replaces the placeholder and frees
+-- it, so the pool's change is known by its name, and a request's change
+-- to another setting is still refused. Skipped where pg_trgm is not
+-- installed (safesession_placeholder_1.out).
+SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'pg_trgm')
+    AS have_pg_trgm \gset
+\if :have_pg_trgm
+\else
+\echo pg_trgm is not installed; skipped
+pg_trgm is not installed; skipped
+\quit

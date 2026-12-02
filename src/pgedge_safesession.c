@@ -1759,12 +1759,15 @@ check_unchecked_plan(PlannedStmt *stmt)
 
 /*
  * The pool's own changes for the whole session made in this transaction
- * before the switch, each with the value COMMIT would keep; see
- * note_pool_session_changes().
+ * before the switch, each by name with its type and the value COMMIT would
+ * keep; see note_pool_session_changes(). The name, not the setting's
+ * struct, is kept, since a library that defines a placeholder the pool set
+ * replaces the placeholder's struct and frees it.
  */
 typedef struct PoolSessionChange
 {
-    struct config_generic *gen;
+    char       *name;
+    enum config_type vartype;
     union config_var_val value;
 } PoolSessionChange;
 
@@ -2765,7 +2768,8 @@ note_pool_session_changes(void)
         {
             PoolSessionChange *change = palloc(sizeof(PoolSessionChange));
 
-            change->gen = vars[i];
+            change->name = pstrdup(vars[i]->name);
+            change->vartype = vars[i]->vartype;
             change->value = value_after_commit(vars[i]);
             if (vars[i]->vartype == PGC_STRING &&
                 change->value.stringval != NULL)
@@ -2776,6 +2780,27 @@ note_pool_session_changes(void)
     pfree(vars);
 #endif
     MemoryContextSwitchTo(old);
+}
+
+/*
+ * Does COMMIT still keep the value the pool gave this setting? A setting
+ * whose type changed since was a placeholder the pool set as text, which a
+ * library has since defined, and PostgreSQL has put the pool's text on the
+ * new setting. Its value then matches when SHOW gives that text, as long as
+ * no SET LOCAL covers it.
+ */
+static bool
+pool_value_kept(PoolSessionChange *change, struct config_generic *gen)
+{
+    char       *now;
+
+    if (change->vartype == gen->vartype)
+        return same_value(gen, change->value, value_after_commit(gen));
+    if (change->vartype != PGC_STRING || change->value.stringval == NULL ||
+        gen->stack->state != GUC_SET)
+        return false;
+    now = GetConfigOptionByName(gen->name, NULL, true);
+    return now != NULL && strcmp(now, change->value.stringval) == 0;
 }
 
 static bool
@@ -2790,9 +2815,8 @@ session_change_made(struct config_generic *gen, List *prefixes)
     {
         PoolSessionChange *change = lfirst(lc);
 
-        if (change->gen == gen &&
-            same_value(gen, change->value, value_after_commit(gen)))
-            return false;
+        if (pg_strcasecmp(change->name, gen->name) == 0)
+            return !pool_value_kept(change, gen);
     }
     return true;
 }

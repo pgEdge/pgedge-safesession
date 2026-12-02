@@ -101,6 +101,8 @@ jobs:
               --without-icu --without-readline --without-zlib
           make -j"$(nproc)"
           make install
+          # safesession_placeholder needs pg_trgm from contrib
+          make -C contrib/pg_trgm install
 
       - name: Build and install extension
         run: |

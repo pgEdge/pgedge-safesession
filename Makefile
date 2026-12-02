@@ -21,7 +21,7 @@ REGRESS = safesession_basic safesession_bypass safesession_functions \
           safesession_domainexec safesession_sequences \
           safesession_xproto safesession_delegating \
           safesession_requirewhere safesession_rolelock \
-          safesession_pllook
+          safesession_pllook safesession_placeholder
 REGRESS_OPTS = --inputdir=test
 TAP_TESTS = 1
 
