@@ -789,6 +789,24 @@ BEGIN;
 SET statement_timeout = '5s';
 SELECT set_config('role', 'safesession_lk_user', true) UNION ALL SELECT 'x';
 ROLLBACK;
+-- with the look on for the connection, the request's SET LOCAL over the
+-- pool's own change works, and the pool's value is what COMMIT keeps
+BEGIN;
+SET statement_timeout = '5s';
+SELECT set_config('role', 'safesession_lk_user', true);
+SELECT ss_lk_set_any('statement_timeout', '1s', true) AS local_timeout;
+COMMIT;
+SHOW statement_timeout;
+RESET statement_timeout;
+-- a change for the whole session that a SET LOCAL back to the pool's value
+-- covers is still refused, since COMMIT would keep the request's value
+BEGIN;
+SET work_mem = '8MB';
+SELECT set_config('role', 'safesession_lk_user', true);
+SELECT ss_lk_set_any('work_mem', '77MB', false) AS session_work_mem,
+       set_config('work_mem', '8MB', true) AS local_work_mem;
+COMMIT;
+SHOW work_mem;
 BEGIN;
 SELECT set_config('role', 'safesession_lk_user', true);
 RESET search_path;
@@ -814,6 +832,9 @@ SELECT coalesce(current_setting('app.leak', true), '') AS app_leak,
 -- Test 21: after the switch, a request cannot PREPARE, which would leave
 -- a prepared statement for the next request, or DEALLOCATE, which would
 -- remove one the pool uses. The pool's own statement still runs.
+-- DISCARD TEMP, PLANS and SEQUENCES and UNLISTEN are allowed on purpose:
+-- they drop what the connection holds rather than leave something, and
+-- the pool's prepared statement stays.
 -------------------------------------------------------------------------
 SET SESSION AUTHORIZATION safesession_lk_auth;
 PREPARE ss_lk_pool AS SELECT current_user::text AS who;
@@ -833,6 +854,13 @@ BEGIN;
 SELECT set_config('role', 'safesession_lk_user', true);
 SELECT ss_lk_try('PREPARE ss_lk_mine AS SELECT 1');
 EXECUTE ss_lk_pool;
+COMMIT;
+BEGIN;
+SELECT set_config('role', 'safesession_lk_user', true);
+DISCARD TEMP;
+DISCARD PLANS;
+DISCARD SEQUENCES;
+UNLISTEN *;
 COMMIT;
 SELECT name FROM pg_prepared_statements ORDER BY name;
 DEALLOCATE ss_lk_pool;

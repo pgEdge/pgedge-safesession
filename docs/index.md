@@ -604,7 +604,9 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   with `PERFORM set_config(...)` instead, which costs
   nothing extra. On PostgreSQL 16 and later each look takes
   longer the more settings the session has, about 17 ms
-  with 50,000.
+  with 50,000. With the default settings, on PostgreSQL 18,
+  a short read request on such a connection took about
+  0.15 ms longer, so about a third fewer ran per second.
 - A new name under a locked prefix that the session gets
   some other way than by `SET` or `set_config()`, such as
   from a config reload that reaches it during a request,
@@ -617,9 +619,12 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   made before the switch in the same transaction, is
   refused too when the request then makes the connection's
   first `set_config()` call that is checked when the
-  statement ends. In later requests it works, unless the
-  request changes that setting again. PostgREST makes no
-  such change.
+  statement ends. In later requests it works, and so does
+  a `SET LOCAL` the request adds to that setting. The
+  request's own change to it for the whole session is
+  still refused, even one that a `SET LOCAL` then covers,
+  since `COMMIT` would keep the request's value. PostgREST
+  makes no such change.
 - A pool statement, or a statement in a function the pool
   calls, that calls `set_config()` itself and, as it
   starts, also runs a PL/pgSQL function that calls
@@ -643,7 +648,13 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   with an empty value: on the next request,
   `current_setting('app.owner', true)` gives an empty
   string, not null. PostgreSQL does this, and `NULLIF(...,
-  '')` reads both the same.
+  '')` reads both the same. PL/Perl's `%_SHARED` and
+  PL/Python's `GD` and `SD` also outlast a request.
+- `DISCARD TEMP`, `DISCARD PLANS`, `DISCARD SEQUENCES` and
+  `UNLISTEN` are allowed after the switch on purpose. They
+  drop what the connection holds rather than leave
+  something for the next request, and unlike `DEALLOCATE`
+  they do not remove the pool's prepared statements.
 - When `locked_setting_prefixes` changes, a session that is
   already open follows the new list from its next request:
   a setting whose prefix was removed can be set again. An

@@ -1759,8 +1759,15 @@ check_unchecked_plan(PlannedStmt *stmt)
 
 /*
  * The pool's own changes for the whole session made in this transaction
- * before the switch, as "name=value"; see note_pool_session_changes().
+ * before the switch, each with the value COMMIT would keep; see
+ * note_pool_session_changes().
  */
+typedef struct PoolSessionChange
+{
+    struct config_generic *gen;
+    union config_var_val value;
+} PoolSessionChange;
+
 static List *pool_session_changes = NIL;    /* in TopTransactionContext */
 
 /* These live in the transaction's memory; forget them when that goes. */
@@ -2651,20 +2658,92 @@ session_change_on_stack(struct config_generic *gen)
         (gen->stack->state == GUC_SET || gen->stack->state == GUC_SET_LOCAL);
 }
 
-static char *
-setting_name_value(const char *name)
+/*
+ * The value COMMIT keeps for a setting changed for the whole session. Under
+ * GUC_SET it is the current value. Under GUC_SET_LOCAL, a SET LOCAL covers
+ * the change, and COMMIT puts back the masked value under it, not the
+ * current one.
+ */
+static union config_var_val
+value_after_commit(struct config_generic *gen)
 {
-    char   *value = GetConfigOptionByName(name, NULL, true);
+    union config_var_val value;
 
-    return psprintf("%s=%s", name, value ? value : "");
+    if (gen->stack->state == GUC_SET_LOCAL)
+        return gen->stack->masked.val;
+    switch (gen->vartype)
+    {
+#if PG_VERSION_NUM >= 190000
+        case PGC_BOOL:
+            value.boolval = *gen->_bool.variable;
+            break;
+        case PGC_INT:
+            value.intval = *gen->_int.variable;
+            break;
+        case PGC_REAL:
+            value.realval = *gen->_real.variable;
+            break;
+        case PGC_STRING:
+            value.stringval = *gen->_string.variable;
+            break;
+        case PGC_ENUM:
+            value.enumval = *gen->_enum.variable;
+            break;
+#else
+        case PGC_BOOL:
+            value.boolval = *((struct config_bool *) gen)->variable;
+            break;
+        case PGC_INT:
+            value.intval = *((struct config_int *) gen)->variable;
+            break;
+        case PGC_REAL:
+            value.realval = *((struct config_real *) gen)->variable;
+            break;
+        case PGC_STRING:
+            value.stringval = *((struct config_string *) gen)->variable;
+            break;
+        case PGC_ENUM:
+            value.enumval = *((struct config_enum *) gen)->variable;
+            break;
+#endif
+        default:
+            elog(ERROR, "pgedge_safesession: setting \"%s\" has an"
+                 " unknown type", gen->name);
+    }
+    return value;
+}
+
+static bool
+same_value(struct config_generic *gen, union config_var_val a,
+           union config_var_val b)
+{
+    switch (gen->vartype)
+    {
+        case PGC_BOOL:
+            return a.boolval == b.boolval;
+        case PGC_INT:
+            return a.intval == b.intval;
+        case PGC_REAL:
+            return a.realval == b.realval;
+        case PGC_STRING:
+            if (a.stringval == NULL || b.stringval == NULL)
+                return a.stringval == b.stringval;
+            return strcmp(a.stringval, b.stringval) == 0;
+        case PGC_ENUM:
+            return a.enumval == b.enumval;
+    }
+    return false;
 }
 
 /*
  * Once a session has had a call that asks for the look, every hold asks for
  * it (see unread_set_config_seen), so the pool's own change for the whole
  * session made before the switch in the same transaction, such as SET
- * statement_timeout, would be found too. It is noted with its value when
- * the hold is taken, and the look passes it while it still has that value.
+ * statement_timeout, would be found too. It is noted with the value COMMIT
+ * would keep when the hold is taken, and the look passes it while COMMIT
+ * would still keep that value. A SET LOCAL the request adds on top changes
+ * only the current value, so it passes; a change for the whole session
+ * under such a SET LOCAL changes the kept value, so it does not.
  */
 static void
 note_pool_session_changes(void)
@@ -2683,8 +2762,16 @@ note_pool_session_changes(void)
 #endif
     for (i = 0; i < nvars; i++)
         if (session_change_on_stack(vars[i]))
-            pool_session_changes = lappend(pool_session_changes,
-                                           setting_name_value(vars[i]->name));
+        {
+            PoolSessionChange *change = palloc(sizeof(PoolSessionChange));
+
+            change->gen = vars[i];
+            change->value = value_after_commit(vars[i]);
+            if (vars[i]->vartype == PGC_STRING &&
+                change->value.stringval != NULL)
+                change->value.stringval = pstrdup(change->value.stringval);
+            pool_session_changes = lappend(pool_session_changes, change);
+        }
 #if PG_VERSION_NUM >= 160000
     pfree(vars);
 #endif
@@ -2695,17 +2782,18 @@ static bool
 session_change_made(struct config_generic *gen, List *prefixes)
 {
     ListCell   *lc;
-    char       *now;
 
     if (!session_change_on_stack(gen) || session_change_exempt(gen->name) ||
         name_under_prefixes(gen->name, prefixes))
         return false;
-    if (pool_session_changes == NIL)
-        return true;
-    now = setting_name_value(gen->name);
     foreach(lc, pool_session_changes)
-        if (strcmp(lfirst(lc), now) == 0)
+    {
+        PoolSessionChange *change = lfirst(lc);
+
+        if (change->gen == gen &&
+            same_value(gen, change->value, value_after_commit(gen)))
             return false;
+    }
     return true;
 }
 
