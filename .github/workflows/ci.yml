@@ -37,6 +37,7 @@ jobs:
           sudo apt-get -y install \
               postgresql-${{ matrix.pg_version }} \
               postgresql-server-dev-${{ matrix.pg_version }} \
+              postgresql-plperl-${{ matrix.pg_version }} \
               libipc-run-perl
 
       - name: Build extension
@@ -100,6 +101,8 @@ jobs:
               --without-icu --without-readline --without-zlib
           make -j"$(nproc)"
           make install
+          # safesession_placeholder needs pg_trgm from contrib
+          make -C contrib/pg_trgm install
 
       - name: Build and install extension
         run: |
