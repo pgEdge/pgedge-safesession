@@ -4498,12 +4498,14 @@ static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 #endif
 static bool lock_operators_known = false;
 static bool lock_operators_exist = false;
+static uint64 lock_operators_generation = 0;
 static Oid  lock_operator_logged = InvalidOid;
 
 static void
 invalidate_lock_operators(Datum arg, int cacheid, uint32 hashvalue)
 {
     lock_operators_known = false;
+    lock_operators_generation++;
 }
 
 static bool
@@ -4513,14 +4515,19 @@ hide_statistics(void)
     SysScanDesc scan;
     HeapTuple   tup;
     Oid         found = InvalidOid;
+    uint64      generation = lock_operators_generation;
 
     if (!switch_done())
         return false;
     if (lock_operators_known)
         return lock_operators_exist;
 
-    /* Known first, so a change made while pg_operator is read is seen */
-    lock_operators_known = true;
+    /*
+     * Known only once the scan has finished with no change to pg_operator
+     * while it ran. A cancel or statement_timeout can end the scan with an
+     * error, and the next planning must then look again rather than plan
+     * with statistics.
+     */
     rel = table_open(OperatorRelationId, AccessShareLock);
     scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
     while (!OidIsValid(found) &&
@@ -4534,6 +4541,7 @@ hide_statistics(void)
     systable_endscan(scan);
     table_close(rel, AccessShareLock);
     lock_operators_exist = OidIsValid(found);
+    lock_operators_known = generation == lock_operators_generation;
     if (lock_operators_exist && found != lock_operator_logged)
     {
         lock_operator_logged = found;

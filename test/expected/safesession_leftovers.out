@@ -995,7 +995,6 @@ CREATE VIEW ss_lo_opv AS SELECT * FROM ss_lo_opt WHERE a === 7;
 GRANT SELECT ON ss_lo_opt, ss_lo_opv TO safesession_lo_user;
 GRANT EXECUTE ON FUNCTION ss_lo_rows(text) TO PUBLIC;
 SET SESSION AUTHORIZATION safesession_lo_auth;
-SET client_min_messages = log;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
      set_config      
@@ -1003,9 +1002,12 @@ SELECT set_config('role', 'safesession_lo_user', true);
  safesession_lo_user
 (1 row)
 
-SELECT ss_lo_rows('SELECT * FROM ss_lo_opt WHERE a = 1') AS rows_guessed;
+-- The first planning after the switch logs the operator. One query, so a
+-- server that logs statements adds no lines of its own.
+SET LOCAL client_min_messages = log\; DO $$ BEGIN PERFORM count(*) FROM ss_lo_opt WHERE a = 1; END $$\; SET LOCAL client_min_messages = notice;
 LOG:  pgedge_safesession: requests after the role switch are planned without statistics, because operator ===(integer,integer) takes a session advisory lock
 HINT:  Drop the operator to plan with statistics again.
+SELECT ss_lo_rows('SELECT * FROM ss_lo_opt WHERE a = 1') AS rows_guessed;
  rows_guessed 
 --------------
             5
@@ -1043,7 +1045,6 @@ SELECT ss_lo_try('EXPLAIN SELECT * FROM ss_lo_opt x JOIN ss_lo_opt y
 (1 row)
 
 COMMIT;
-RESET client_min_messages;
 SELECT * FROM ss_lo_left() WHERE what = 'advisory locks';
       what      | n 
 ----------------+---

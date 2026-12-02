@@ -577,9 +577,11 @@ CREATE VIEW ss_lo_opv AS SELECT * FROM ss_lo_opt WHERE a === 7;
 GRANT SELECT ON ss_lo_opt, ss_lo_opv TO safesession_lo_user;
 GRANT EXECUTE ON FUNCTION ss_lo_rows(text) TO PUBLIC;
 SET SESSION AUTHORIZATION safesession_lo_auth;
-SET client_min_messages = log;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
+-- The first planning after the switch logs the operator. One query, so a
+-- server that logs statements adds no lines of its own.
+SET LOCAL client_min_messages = log\; DO $$ BEGIN PERFORM count(*) FROM ss_lo_opt WHERE a = 1; END $$\; SET LOCAL client_min_messages = notice;
 SELECT ss_lo_rows('SELECT * FROM ss_lo_opt WHERE a = 1') AS rows_guessed;
 SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE a === 7');
 SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE ss_lo_is7(a)');
@@ -588,7 +590,6 @@ SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE a === 7 AND b = 1');
 SELECT ss_lo_try('EXPLAIN SELECT * FROM ss_lo_opt x JOIN ss_lo_opt y
                   ON x.a === y.b');
 COMMIT;
-RESET client_min_messages;
 SELECT * FROM ss_lo_left() WHERE what = 'advisory locks';
 RESET SESSION AUTHORIZATION;
 DROP VIEW ss_lo_opv;
