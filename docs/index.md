@@ -557,9 +557,12 @@ switch, these are refused with SQLSTATE 42501:
   `pg_try_advisory_lock` and `pg_try_advisory_lock_shared`,
   in both forms, however they are called. The lock would
   outlast the request, so a later request on another
-  connection that wants the same lock would wait or fail,
-  until a request on that connection let it go with
-  `pg_advisory_unlock` or the pool closed the connection.
+  connection that asks for the same lock in a mode that
+  conflicts with it would wait or fail (shared requests do
+  not conflict with each other), until a request on that
+  connection let it go with `pg_advisory_unlock` or
+  `pg_advisory_unlock_shared`, or the pool closed the
+  connection.
   Use `pg_advisory_xact_lock` or
   `pg_try_advisory_xact_lock`, or for a shared lock
   `pg_advisory_xact_lock_shared` or
@@ -570,6 +573,22 @@ switch, these are refused with SQLSTATE 42501:
   so in a database that has an operator whose function
   takes such a lock, a request is planned without
   statistics after the switch, from default estimates.
+  Any role that can create an operator can cause this,
+  which needs only `CREATE` on a schema (`PUBLIC` has it on
+  `public` in PostgreSQL 14 and earlier). The server log
+  names the operator, once per backend. To find such
+  operators:
+
+    ```sql
+    SELECT o.oid::regoperator AS operator, o.oprcode
+    FROM pg_operator o JOIN pg_proc p ON p.oid = o.oprcode
+    WHERE p.pronamespace = 'pg_catalog'::regnamespace
+      AND p.proname IN ('pg_advisory_lock',
+                        'pg_advisory_lock_shared',
+                        'pg_try_advisory_lock',
+                        'pg_try_advisory_lock_shared');
+    ```
+
 - A temporary object still there when the statement ends:
   a temporary table, view or sequence, or a function in
   `pg_temp`, however it was created, such as with
@@ -715,7 +734,9 @@ or `set_config(..., false)`. Its `PREPARE` gets the
   `current_setting('app.owner', true)` gives an empty
   string, not null. PostgreSQL does this, and `NULLIF(...,
   '')` reads both the same. PL/Perl's `%_SHARED` and
-  PL/Python's `GD` and `SD` also outlast a request.
+  PL/Python's `GD` and `SD` also outlast a request, and so
+  do rows a request inserts into a temporary table that
+  the pool created before the switch and keeps.
 - `DISCARD TEMP`, `DISCARD PLANS`, `DISCARD SEQUENCES` and
   `UNLISTEN` are allowed after the switch on purpose. They
   drop what the connection holds rather than leave

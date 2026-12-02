@@ -4485,7 +4485,9 @@ refuse_session_advisory_lock(Oid funcid)
  *
  * So after the switch, in a database that has such an operator, the
  * planner gets no statistics: it guesses from defaults and calls no
- * operator. A database with no such operator plans as before.
+ * operator. A database with no such operator plans as before. Any role
+ * that can create an operator can do this to every request, so the
+ * server log names the operator, once per backend for each one found.
  */
 static get_relation_stats_hook_type prev_relation_stats_hook = NULL;
 static get_index_stats_hook_type prev_index_stats_hook = NULL;
@@ -4496,6 +4498,7 @@ static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 #endif
 static bool lock_operators_known = false;
 static bool lock_operators_exist = false;
+static Oid  lock_operator_logged = InvalidOid;
 
 static void
 invalidate_lock_operators(Datum arg, int cacheid, uint32 hashvalue)
@@ -4509,6 +4512,7 @@ hide_statistics(void)
     Relation    rel;
     SysScanDesc scan;
     HeapTuple   tup;
+    Oid         found = InvalidOid;
 
     if (!switch_done())
         return false;
@@ -4517,15 +4521,30 @@ hide_statistics(void)
 
     /* Known first, so a change made while pg_operator is read is seen */
     lock_operators_known = true;
-    lock_operators_exist = false;
     rel = table_open(OperatorRelationId, AccessShareLock);
     scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
-    while (!lock_operators_exist &&
+    while (!OidIsValid(found) &&
            HeapTupleIsValid(tup = systable_getnext(scan)))
-        lock_operators_exist = is_session_advisory_lock(
-            ((Form_pg_operator) GETSTRUCT(tup))->oprcode);
+    {
+        Form_pg_operator op = (Form_pg_operator) GETSTRUCT(tup);
+
+        if (is_session_advisory_lock(op->oprcode))
+            found = op->oid;
+    }
     systable_endscan(scan);
     table_close(rel, AccessShareLock);
+    lock_operators_exist = OidIsValid(found);
+    if (lock_operators_exist && found != lock_operator_logged)
+    {
+        lock_operator_logged = found;
+        ereport(LOG,
+                (errmsg("pgedge_safesession: requests after the role switch"
+                        " are planned without statistics, because operator"
+                        " %s takes a session advisory lock",
+                        format_operator(found)),
+                 errhint("Drop the operator to plan with statistics"
+                         " again.")));
+    }
     return lock_operators_exist;
 }
 
@@ -4737,6 +4756,10 @@ temp_column_exists(Oid relid, int32 attnum)
     return found;
 }
 
+/*
+ * A list scan: temp_kept holds only the ON COMMIT DROP tables made in this
+ * transaction and their parts, usually a few entries.
+ */
 static TempObject *
 temp_kept_object(Oid classId, Oid objectId)
 {
@@ -4862,6 +4885,7 @@ check_temp_leftovers(bool final)
         if (temp_noted == NIL)
             return;
         old = MemoryContextSwitchTo(TopTransactionContext);
+        list_free(temp_kept);
         temp_kept = NIL;
         foreach(lc, temp_noted)
         {
@@ -4922,6 +4946,8 @@ check_temp_leftovers(bool final)
             else
                 still = lappend(still, obj);
         }
+        /* The cells only; the objects stay in temp_noted */
+        list_free(left);
         left = still;
     }
 

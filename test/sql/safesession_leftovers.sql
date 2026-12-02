@@ -529,6 +529,7 @@ BEGIN
     CREATE TEMP TABLE ss_lo_rt (a int) ON COMMIT DROP;
     CREATE TEMP TABLE ss_lo_rt_user (secret text, c ss_lo_rt);
 END $$;
+\echo :LAST_ERROR_SQLSTATE
 ROLLBACK;
 
 -------------------------------------------------------------------------
@@ -545,6 +546,7 @@ BEGIN
     CREATE RULE ss_lo_rv_ins AS ON INSERT TO ss_lo_rv_view
         DO INSTEAD INSERT INTO ss_lo_rv VALUES (NEW.a);
 END $$;
+\echo :LAST_ERROR_SQLSTATE
 ROLLBACK;
 RESET SESSION AUTHORIZATION;
 
@@ -554,8 +556,8 @@ RESET SESSION AUTHORIZATION;
 -- whose function takes a session advisory lock, the planner gets no
 -- statistics after the switch, so planning takes no lock: not for the
 -- operator in the query, in an inlined SQL function, in a view, with
--- extended statistics or in a join. Once the operator is gone, the
--- statistics are used again.
+-- extended statistics or in a join. The server log names the operator.
+-- Once the operator is gone, the statistics are used again.
 -------------------------------------------------------------------------
 CREATE TABLE ss_lo_opt (a int, b int);
 INSERT INTO ss_lo_opt SELECT g % 5, g % 5 FROM generate_series(1, 1000) g;
@@ -575,6 +577,7 @@ CREATE VIEW ss_lo_opv AS SELECT * FROM ss_lo_opt WHERE a === 7;
 GRANT SELECT ON ss_lo_opt, ss_lo_opv TO safesession_lo_user;
 GRANT EXECUTE ON FUNCTION ss_lo_rows(text) TO PUBLIC;
 SET SESSION AUTHORIZATION safesession_lo_auth;
+SET client_min_messages = log;
 BEGIN;
 SELECT set_config('role', 'safesession_lo_user', true);
 SELECT ss_lo_rows('SELECT * FROM ss_lo_opt WHERE a = 1') AS rows_guessed;
@@ -585,6 +588,7 @@ SELECT ss_lo_try('SELECT count(*) FROM ss_lo_opt WHERE a === 7 AND b = 1');
 SELECT ss_lo_try('EXPLAIN SELECT * FROM ss_lo_opt x JOIN ss_lo_opt y
                   ON x.a === y.b');
 COMMIT;
+RESET client_min_messages;
 SELECT * FROM ss_lo_left() WHERE what = 'advisory locks';
 RESET SESSION AUTHORIZATION;
 DROP VIEW ss_lo_opv;
@@ -599,6 +603,41 @@ COMMIT;
 RESET SESSION AUTHORIZATION;
 DROP FUNCTION ss_lo_rows(text);
 DROP TABLE ss_lo_opt;
+
+-------------------------------------------------------------------------
+-- Test 21: a session advisory lock taken by an aggregate's final
+-- function, which the executor sets up for the aggregate, is refused.
+-------------------------------------------------------------------------
+CREATE AGGREGATE ss_lo_lockagg(bigint) (SFUNC = int8larger, STYPE = bigint,
+    FINALFUNC = pg_try_advisory_lock);
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+SELECT ss_lo_try('SELECT ss_lo_lockagg(g) FROM generate_series(1, 3) g');
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'advisory locks';
+RESET SESSION AUTHORIZATION;
+DROP AGGREGATE ss_lo_lockagg(bigint);
+
+-------------------------------------------------------------------------
+-- Test 22: a temporary table OF an ON COMMIT DROP table's row type cannot
+-- be left either: PostgreSQL itself refuses a typed table OF a table's
+-- row type, and nothing stays.
+-------------------------------------------------------------------------
+SET SESSION AUTHORIZATION safesession_lo_auth;
+BEGIN;
+SELECT set_config('role', 'safesession_lo_user', true);
+-- only the SQLSTATE, since the message differs between versions
+\set VERBOSITY sqlstate
+DO $$
+BEGIN
+    CREATE TEMP TABLE ss_lo_ofk (a int) ON COMMIT DROP;
+    CREATE TEMP TABLE ss_lo_of OF ss_lo_ofk;
+END $$;
+\set VERBOSITY default
+COMMIT;
+SELECT * FROM ss_lo_left() WHERE what = 'temporary relations';
+RESET SESSION AUTHORIZATION;
 
 \set SHOW_CONTEXT errors
 SELECT * FROM ss_lo_left();
